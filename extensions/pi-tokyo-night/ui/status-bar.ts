@@ -97,6 +97,7 @@ type CacheUsage = Pick<
 
 type SessionUsageSummary = {
   stats: SessionStats;
+  assistantStats: SessionStats;
   cacheHitRate: number | undefined;
 };
 
@@ -233,6 +234,14 @@ function sessionUsage(value: unknown): SessionStats | undefined {
   };
 }
 
+function addUsage(stats: SessionStats, usage: SessionStats): void {
+  stats.input += usage.input;
+  stats.output += usage.output;
+  stats.cacheRead += usage.cacheRead;
+  stats.cacheWrite += usage.cacheWrite;
+  stats.cost += usage.cost;
+}
+
 function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
   const stats: SessionStats = {
     input: 0,
@@ -241,6 +250,7 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     cacheWrite: 0,
     cost: 0,
   };
+  const assistantStats = { ...stats };
   let cacheReported = false;
   let latestAssistantCacheValid = false;
   let latestRate: number | undefined;
@@ -249,7 +259,7 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
       getEntries?: () => unknown[];
     };
     if (typeof manager.getEntries !== "function") {
-      return { stats, cacheHitRate: undefined };
+      return { stats, assistantStats, cacheHitRate: undefined };
     }
     const entries = manager.getEntries();
     for (const candidate of entries) {
@@ -264,18 +274,15 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
       const rawUsage = entry.type === "message" &&
           (assistant || entry.message?.role === "toolResult")
         ? entry.message?.usage
-        : (entry.type === "compaction" || entry.type === "branch_summary")
+        : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary")
           ? entry.usage
           : undefined;
       if (rawUsage === undefined) continue;
 
       const totalsUsage = sessionUsage(rawUsage);
       if (totalsUsage) {
-        stats.input += totalsUsage.input;
-        stats.output += totalsUsage.output;
-        stats.cacheRead += totalsUsage.cacheRead;
-        stats.cacheWrite += totalsUsage.cacheWrite;
-        stats.cost += totalsUsage.cost;
+        addUsage(stats, totalsUsage);
+        if (assistant) addUsage(assistantStats, totalsUsage);
       }
       const nativeCacheUsage = cacheUsage(rawUsage);
       if (assistant) {
@@ -299,10 +306,11 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     }
   } catch (error) {
     handleExtensionError(error, "session usage summary");
-    return { stats, cacheHitRate: undefined };
+    return { stats, assistantStats, cacheHitRate: undefined };
   }
   return {
     stats,
+    assistantStats,
     cacheHitRate: latestAssistantCacheValid && cacheReported
       ? latestRate
       : undefined,
@@ -350,6 +358,11 @@ export function getLatestCacheHitRate(
 
 export function invalidateSessionStats(ctx: ExtensionContext): void {
   sessionStatsCache.delete(ctx.sessionManager as unknown as object);
+}
+
+/** Standalone usage can arrive before the live assistant reply is persisted. */
+export function getAssistantStats(ctx: ExtensionContext): LiveSessionUsage {
+  return getSessionSummary(ctx).assistantStats;
 }
 
 export function getSessionStats(ctx: ExtensionContext): LiveSessionUsage {
