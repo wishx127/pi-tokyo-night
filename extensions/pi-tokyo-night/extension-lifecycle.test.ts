@@ -1414,6 +1414,37 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
+  it("keeps live assistant usage until the reply itself is persisted alongside standalone usage", async () => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    const entries: any[] = [];
+    fixture.ctx.sessionManager.getEntries = () => entries;
+    fixture.ctx.sessionManager.getLeafId = () => String(entries.length);
+    await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")(
+      { requestRender: vi.fn(), mode: "regular" },
+      theme,
+    );
+    const usage = { input: 10, output: 5, cost: { total: 0.01 } };
+    const message = { role: "assistant", usage };
+    await fixture.emit("agent_start", {}, fixture.ctx);
+    await fixture.emit("message_update", {
+      assistantMessageEvent: { type: "text_delta", partial: { usage } },
+    }, fixture.ctx);
+    entries.push({ type: "usage", kind: "subagent", usage });
+    expect(status.render(500).join("\n")).toContain("↑20 ↓10");
+
+    await fixture.emit("message_end", { message }, fixture.ctx);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(status.render(500).join("\n")).toContain("↑20 ↓10");
+
+    entries.push({ type: "message", message });
+    await fixture.emit("turn_end", {}, fixture.ctx);
+    expect(status.render(500).join("\n")).toContain("↑20 ↓10");
+    expect(status.render(500).join("\n")).toContain("$0.02");
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
   it("shows final usage when no partial update carried usage", async () => {
     vi.useFakeTimers();
     const fixture = makeFixture();
