@@ -45,7 +45,7 @@ import {
 } from "./ui/neon-studio-controller";
 import {
   buildStatusLines,
-  getSessionStats,
+  getAssistantStats,
   invalidateSessionStats,
   type LiveSessionUsage,
 } from "./ui/status-bar";
@@ -453,7 +453,7 @@ export function registerTokyoNightExtension(
     if (!next) return;
     clearLiveUsageReconcile(session);
     if (!session.liveUsage) {
-      session.liveUsageBaseline = getSessionStats(session.context);
+      session.liveUsageBaseline = getAssistantStats(session.context);
     }
     session.liveUsageFinalizing = false;
     if (sameLiveUsage(session.liveUsage, next)) return;
@@ -470,7 +470,7 @@ export function registerTokyoNightExtension(
     // Pi may persist the finalized message without changing the current leaf.
     // Only lifecycle events and bounded retries may re-scan; never animation renders.
     invalidateSessionStats(session.context);
-    const persisted = getSessionStats(session.context);
+    const persisted = getAssistantStats(session.context);
     if (!usageIncludesLiveValue(persisted, baseline, live)) return false;
 
     clearLiveUsageReconcile(session);
@@ -994,7 +994,7 @@ export function registerTokyoNightExtension(
           codexUsageStore,
           session.kimiUsageStore,
           session.liveUsageFinalizing && session.liveUsage && session.liveUsageBaseline &&
-            usageIncludesLiveValue(getSessionStats(session.context), session.liveUsageBaseline, session.liveUsage)
+            usageIncludesLiveValue(getAssistantStats(session.context), session.liveUsageBaseline, session.liveUsage)
             ? undefined : session.liveUsage,
           session.outputTps ?? session.outputTpsLast,
         );

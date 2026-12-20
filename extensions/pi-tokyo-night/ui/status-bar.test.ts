@@ -1010,6 +1010,27 @@ describe("buildStatusLine", () => {
     expect(line).toContain("$1.85");
   });
 
+  it("counts standalone usage without changing the latest assistant cache rate", () => {
+    const ctx = makeContext([
+      makeAssistant(100, 20, 100),
+      { type: "usage", kind: "cache_warm", usage: makeUsage(10, 0, 200, 0, 0.01) },
+      { type: "usage", kind: "subagent", usage: makeUsage(40, 10, 0, 5, 0.04) },
+    ]);
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+    expect(line).toContain("↑150 ↓30 R300 W5 CH50.0%");
+    expect(line).toContain("$1.30");
+  });
+
+  it("counts arbitrary usage kinds without inventing an assistant cache rate", () => {
+    const ctx = makeContext([
+      { type: "usage", kind: "classifier", usage: makeUsage(50, 1, 20, 0, 0.03) },
+    ]);
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+    expect(line).toContain("↑50 ↓1 R20");
+    expect(line).toContain("$0.03");
+    expect(line).not.toContain("CH");
+  });
+
   it("uses the active branch rather than full-session totals for context fallback", () => {
     const branch = [makeAssistant(100, 0)];
     const entries = [makeAssistant(1000, 0, 1000, 0)];
