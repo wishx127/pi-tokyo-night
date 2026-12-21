@@ -180,6 +180,23 @@ describe("Neon Studio asynchronous persistence", () => {
     }
   });
 
+  it("closes with session-only changes when a damaged file is protected", async () => {
+    const configPath = path.join(agentDirectory, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, "{invalid");
+    const { config, controller, done, errorSink, notify, saveTheme, restoreTheme } = makePersistingStudio();
+    await config.read(errorSink);
+    controller.changeSetting("appearance", 0);
+    controller.changeSetting("appearance", 1);
+    await expect(controller.saveAndClose()).resolves.toBe(true);
+    expect(done).toHaveBeenCalledOnce();
+    expect(config.get().panel).toBe(false);
+    expect(saveTheme).not.toHaveBeenCalled();
+    expect(restoreTheme).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(fs.readFileSync(configPath, "utf8")).toBe("{invalid");
+  });
+
   it("keeps Studio open after a failed save and lets the user retry", async () => {
     vi.spyOn(fs.promises, "rename").mockRejectedValueOnce(new Error("rename failed"));
     const { controller, done, notify, errorSink, studio, tui } = makePersistingStudio();

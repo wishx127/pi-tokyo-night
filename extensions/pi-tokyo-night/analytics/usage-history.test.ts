@@ -501,7 +501,7 @@ describe("summarizeUsageHistory", () => {
       JSON.stringify(entry) + "\n";
   }
 
-  it("keeps identical entry IDs and usage in unrelated sessions and headerless imports", async () => {
+  it("keeps identical entry IDs and usage in unrelated sessions and imports without a session ID", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     try {
       await mkdir(join(sessionsDirectory, "other"));
@@ -509,10 +509,60 @@ describe("summarizeUsageHistory", () => {
       await writeFile(join(sessionsDirectory, "other", "run.jsonl"), session("two"));
       await writeFile(join(sessionsDirectory, "a.jsonl"), JSON.stringify(assistant));
       await writeFile(join(sessionsDirectory, "b.jsonl"), JSON.stringify(assistant));
+      await writeFile(join(sessionsDirectory, "c.jsonl"), session(" "));
+      await writeFile(join(sessionsDirectory, "d.jsonl"), session(" "));
 
       const history = await readUsageHistory({ sessionsDirectory });
 
-      expect(history?.records.map((entry) => entry.tokens)).toEqual([17, 17, 17, 17]);
+      expect(history?.records.map((entry) => entry.tokens)).toEqual([17, 17, 17, 17, 17, 17]);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an imported session once and keeps new replies in both copies", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const options = { sessionsDirectory, cachePath: join(sessionsDirectory, "usage-cache.json") };
+    const original = join(sessionsDirectory, "run.jsonl");
+    const imported = join(sessionsDirectory, "run-1.jsonl");
+    const shared = session("original");
+    const reply = (id: string, input: number) => JSON.stringify({
+      ...assistant,
+      id,
+      message: { ...assistant.message, usage: { input } },
+    }) + "\n";
+    try {
+      await writeFile(original, shared);
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+      await writeFile(imported, shared);
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+
+      await writeFile(original, shared + reply("11111111", 21));
+      await writeFile(imported, shared + reply("22222222", 32));
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), session("fork", imported) + reply("22222222", 32));
+      const tokens = async () => (await readUsageHistory(options))?.records
+        .map((record) => record.tokens)
+        .sort((a, b) => a - b);
+      expect(await tokens()).toEqual([17, 21, 32]);
+      vi.mocked(createReadStream).mockClear();
+      expect(await tokens()).toEqual([17, 21, 32]);
+      expect(createReadStream).not.toHaveBeenCalled();
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps fork ancestry when an imported copy resolves its relative parent in a different directory", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    try {
+      await mkdir(join(sessionsDirectory, "backup"));
+      await writeFile(join(sessionsDirectory, "parent.jsonl"), session("parent"));
+      const fork = session("fork", "parent.jsonl");
+      await writeFile(join(sessionsDirectory, "backup", "fork.jsonl"), fork);
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), fork);
+
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records).toHaveLength(1);
     } finally {
       await rm(sessionsDirectory, { recursive: true, force: true });
     }
@@ -572,6 +622,20 @@ describe("summarizeUsageHistory", () => {
     try {
       await writeFile(original, session("original"));
       await writeFile(join(sessionsDirectory, "fork.jsonl"), "\n{bad json\n" + session("fork", original));
+      const options = { sessionsDirectory, cachePath: join(sessionsDirectory, "cache.json") };
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("matches an imported parent by its original Pi session ID after a rename", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    try {
+      const original = "/old/2026-03-10T08-00-00-000Z_original.jsonl";
+      await writeFile(join(sessionsDirectory, "backup.jsonl"), session("original"));
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), session("fork", original));
       const options = { sessionsDirectory, cachePath: join(sessionsDirectory, "cache.json") };
       expect((await readUsageHistory(options))?.records).toHaveLength(1);
       expect((await readUsageHistory(options))?.records).toHaveLength(1);

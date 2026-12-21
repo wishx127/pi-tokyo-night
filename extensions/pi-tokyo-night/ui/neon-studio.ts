@@ -262,7 +262,9 @@ export class NeonStudioComponent implements Component {
       "",
       renderTheme.fg(
         "dim",
-        " ↑/↓ navigate  Tab section  Enter/←/→ change  Esc save",
+        this.controller.config.blockedFile
+          ? " Session only  Esc exit  ↑/↓ navigate  Tab section  Enter/←/→ change"
+          : " ↑/↓ navigate  Tab section  Enter/←/→ change  Esc save",
       ),
     ];
   }
@@ -609,9 +611,11 @@ export class NeonStudioComponent implements Component {
         {
           label: "Theme",
           value: themeLabel,
-          description: this.controller.themeChoice === "automatic"
-            ? "Detect current terminal colors now; restart Pi to keep Automatic"
-            : "Preview the full interface; Esc saves the selected theme",
+          description: this.controller.config.blockedFile
+            ? "Preview the theme for this session only"
+            : this.controller.themeChoice === "automatic"
+              ? "Detect current terminal colors now; restart Pi to keep Automatic"
+              : "Preview the full interface; Esc saves the selected theme",
         },
         {
           label: "Top Panel",

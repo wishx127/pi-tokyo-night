@@ -40,7 +40,7 @@ import {
 } from "./ui/neon-studio-controller";
 import {
   buildStatusLines,
-  getAssistantStats,
+  getAssistantProgress,
   invalidateSessionStats,
   type LiveSessionUsage,
 } from "./ui/status-bar";
@@ -106,6 +106,7 @@ type SessionUIResources = {
 
 type SessionState = {
   generation: number;
+  configWarningShown?: boolean;
   ui: ExtensionUIContext;
   mode: TokyoNightMode;
   hasUI: boolean;
@@ -123,7 +124,7 @@ type SessionState = {
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
   liveUsage: LiveSessionUsage | undefined;
-  liveUsageBaseline: LiveSessionUsage | undefined;
+  pendingAssistant: { previousCount: number; message?: { responseId?: string; timestamp: number } } | undefined;
   liveUsageFinalizing: boolean;
   liveUsageRevision: number;
   liveUsageReconcileTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -358,6 +359,20 @@ export function registerTokyoNightExtension(
   const isCurrent = (session: SessionState): boolean =>
     activeSession === session && !session.disposed && session.generation === generation;
 
+  const warnTemporarySettings = (ctx: ExtensionContext, session?: SessionState): void => {
+    const file = configManager.blockedFile;
+    if (!file || !ctx.hasUI || session?.configWarningShown || (session && !isCurrent(session))) return;
+    try {
+      ctx.ui.notify(
+        `${EXT_PREFIX} Could not read ${file}. Changes apply to this session only. Fix the file and reload Pi.`,
+        "warning",
+      );
+      if (session) session.configWarningShown = true;
+    } catch (error) {
+      if (!isStaleExtensionContextError(error)) errorSink(error, "settings warning");
+    }
+  };
+
   const stopKimiPolling = (): void => {
     if (kimiPollTimer !== undefined) clearInterval(kimiPollTimer);
     kimiPollTimer = undefined;
@@ -410,16 +425,17 @@ export function registerTokyoNightExtension(
     if (configManager.get().statusModules.tokens) requestStatusRenderFor(session);
   };
 
-  const usageIncludesLiveValue = (
-    stats: LiveSessionUsage,
-    baseline: LiveSessionUsage,
-    live: LiveSessionUsage,
-  ): boolean =>
-    stats.input >= baseline.input + live.input &&
-    stats.output >= baseline.output + live.output &&
-    stats.cacheRead >= baseline.cacheRead + live.cacheRead &&
-    stats.cacheWrite >= baseline.cacheWrite + live.cacheWrite &&
-    stats.cost >= baseline.cost + live.cost;
+  // Later message_end hooks can correct tokens and cost downwards. Match the
+  // saved reply, not its estimates. Older hosts may omit the response ID.
+  const replyPersisted = (session: SessionState): boolean => {
+    const pending = session.pendingAssistant;
+    if (!session.liveUsageFinalizing || !pending) return false;
+    const saved = getAssistantProgress(session.context);
+    if (saved.count <= pending.previousCount) return false;
+    const message = pending.message;
+    if (message?.responseId && saved.responseId) return saved.responseId === message.responseId;
+    return message?.timestamp === undefined || saved.timestamp === undefined || saved.timestamp === message.timestamp;
+  };
 
   const clearLiveUsageReconcile = (session: SessionState): void => {
     if (session.liveUsageReconcileTimeout !== undefined) {
@@ -443,7 +459,7 @@ export function registerTokyoNightExtension(
     if (!next) return;
     clearLiveUsageReconcile(session);
     if (!session.liveUsage) {
-      session.liveUsageBaseline = getAssistantStats(session.context);
+      session.pendingAssistant = { previousCount: getAssistantProgress(session.context).count };
     }
     session.liveUsageFinalizing = false;
     if (sameLiveUsage(session.liveUsage, next)) return;
@@ -453,19 +469,16 @@ export function registerTokyoNightExtension(
   };
 
   const reconcileLiveUsage = (session: SessionState): boolean => {
-    const live = session.liveUsage;
-    const baseline = session.liveUsageBaseline;
-    if (!session.liveUsageFinalizing || !live || !baseline) return false;
+    if (!session.liveUsageFinalizing || !session.liveUsage) return false;
 
     // Pi may persist the finalized message without changing the current leaf.
     // Only lifecycle events and bounded retries may re-scan; never animation renders.
     invalidateSessionStats(session.context);
-    const persisted = getAssistantStats(session.context);
-    if (!usageIncludesLiveValue(persisted, baseline, live)) return false;
+    if (!replyPersisted(session)) return false;
 
     clearLiveUsageReconcile(session);
     session.liveUsage = undefined;
-    session.liveUsageBaseline = undefined;
+    session.pendingAssistant = undefined;
     session.liveUsageFinalizing = false;
     session.liveUsageRevision += 1;
     requestStatusRenderFor(session);
@@ -988,9 +1001,7 @@ export function registerTokyoNightExtension(
           configManager,
           codexUsageStore,
           session.kimiUsageStore,
-          session.liveUsageFinalizing && session.liveUsage && session.liveUsageBaseline &&
-            usageIncludesLiveValue(getAssistantStats(session.context), session.liveUsageBaseline, session.liveUsage)
-            ? undefined : session.liveUsage,
+          replyPersisted(session) ? undefined : session.liveUsage,
           session.outputTps ?? session.outputTpsLast,
         );
         return buildStatusWidgetLines(
@@ -1082,7 +1093,12 @@ export function registerTokyoNightExtension(
           // Fullscreen composes status inside BorderlessEditor so the host's
           // fixed editor height cannot insert a separator row before it.
           if (isFullscreenTui(tui)) return [];
-          return renderStatusLines(width, session.ui.theme ?? theme);
+          const lines = renderStatusLines(width, session.ui.theme ?? theme);
+          const editor = session.resources.editor;
+          return editor && activeNeonStudio?.session !== session &&
+            session.ui.getEditorComponent() === session.resources.editorFactory
+            ? editor.fitStatusLines(lines)
+            : lines;
         },
         dispose: () => { if (session.resources.statusTui === tui) session.resources.statusTui = null; },
       };
@@ -1194,7 +1210,9 @@ export function registerTokyoNightExtension(
       }
       if (session.outputTps !== undefined) session.outputTpsLast = session.outputTps;
       resetOutputTps(session);
-      if (session.liveUsage) {
+      if (session.pendingAssistant) {
+        // Pi applies later extensions' corrections to this object in place.
+        session.pendingAssistant.message = event.message;
         session.liveUsageFinalizing = true;
         scheduleLiveUsageReconcile(session);
         requestStatusRenderFor(session);
@@ -1202,9 +1220,13 @@ export function registerTokyoNightExtension(
     }
     session.refreshScheduler?.hostWillRender(false);
   });
-  pi.on("turn_end", async (_event, ctx) => {
+  pi.on("turn_end", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
+    // message_end can see an intermediate copy when multiple hooks replace a reply.
+    if (session.pendingAssistant && event.message?.role === "assistant") {
+      session.pendingAssistant.message = event.message;
+    }
     finalizeLiveUsage(session);
   });
   pi.on("tool_execution_start", async (event, ctx) => {
@@ -1314,7 +1336,7 @@ export function registerTokyoNightExtension(
       kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
       liveUsage: undefined,
-      liveUsageBaseline: undefined,
+      pendingAssistant: undefined,
       liveUsageFinalizing: false,
       liveUsageRevision: 0,
       liveUsageReconcileTimeout: undefined,
@@ -1330,6 +1352,7 @@ export function registerTokyoNightExtension(
     sessionsByIdentity.set(identityKey, session);
     await configManager.read(errorSink);
     if (!isCurrent(session)) return;
+    warnTemporarySettings(ctx, session);
     activeModel = ctx.model;
     modelRegistry = ctx.modelRegistry;
     codexUsageStore.clearSnapshot();
@@ -1381,16 +1404,18 @@ export function registerTokyoNightExtension(
           const previousPanel = configManager.get().panel;
           configManager.set("panel", arg === "on");
           const snapshot = configManager.get();
-          if (!await configManager.write(errorSink)) {
+          const saved = await configManager.write(errorSink);
+          if (!saved && !configManager.blockedFile) {
             if (configManager.get() === snapshot) configManager.set("panel", previousPanel);
             if (ctx.hasUI && (!commandSession || isCurrent(commandSession))) {
               ctx.ui.notify("Could not save Tokyo Night panel settings.", "error");
             }
             return;
           }
+          if (!saved) warnTemporarySettings(ctx, commandSession);
           if (!isInteractive(ctx) || !commandSession || !isCurrent(commandSession)) return;
           applyPanelState(commandSession);
-          ctx.ui.notify(`Tokyo Night panel ${arg}`, "info");
+          ctx.ui.notify(`Tokyo Night panel ${arg}${saved ? "" : " (session only)"}`, "info");
         };
         const save = panelSaveTail ? panelSaveTail.then(savePanel, savePanel) : savePanel();
         panelSaveTail = save;
@@ -1653,6 +1678,7 @@ export function registerTokyoNightExtension(
           activeNeonStudio.component = studioComponent.current;
           return studioComponent.current;
         });
+        warnTemporarySettings(ctx, studioSession);
       } finally {
         studioComponent.current?.dispose();
         automaticPreviewRevision += 1;

@@ -247,7 +247,99 @@ describe("Pi theme settings persistence", () => {
   });
 });
 
+describe("temporary settings", () => {
+  let agentDir: string;
+  let configPath: string;
+
+  beforeEach(() => {
+    vi.mocked(TokyoConfigManager.prototype.read).mockRestore();
+    vi.mocked(TokyoConfigManager.prototype.write).mockRestore();
+    agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "tokyo-night-protected-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    fs.mkdirSync(path.join(agentDir, "extensions"));
+    configPath = path.join(agentDir, "extensions", "pi-tokyo-night.json");
+  });
+
+  afterEach(() => {
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  it("warns once and applies panel commands temporarily until a successful reload", async () => {
+    fs.writeFileSync(configPath, '{"rainRows":9,');
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      expect(fixture.ui.notify).toHaveBeenCalledWith(
+        expect.stringMatching(/pi-tokyo-night\.json.*session only.*reload/i), "warning",
+      );
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+      const lines = fixture.customComponent.render(100).join("\n");
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+      expect(lines).toContain("Session only");
+      expect(lines).not.toContain("Esc save");
+      const rain = fixture.widgets.get("tokyo-rain")({ requestRender: vi.fn() });
+      await fixture.command.handler("off", fixture.ctx);
+      expect(rain.render(80)).toHaveLength(0);
+      await fixture.command.handler("on", fixture.ctx);
+      expect(rain.render(80).length).toBeGreaterThan(1);
+      expect(fixture.ui.notify.mock.calls.filter((c: string[]) => c[1] === "warning")).toHaveLength(1);
+      expect(fs.readFileSync(configPath, "utf8")).toBe('{"rainRows":9,');
+      fs.writeFileSync(configPath, '{"rainRows":9,"panel":true}');
+      await fixture.emit("session_start", { reason: "reload" }, fixture.ctx);
+      await fixture.command.handler("off", fixture.ctx);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({ panel: false, rainRows: 9 });
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
+  it("closes Studio and warns when the config becomes unreadable during editing", async () => {
+    fs.writeFileSync(configPath, '{"panel":true}');
+    const fixture = makeFixture("tui", "editing", "tokyo-night-dark");
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+      fixture.customComponent.handleInput("\x1b[B");
+      fixture.customComponent.handleInput("\r");
+      fs.writeFileSync(configPath, "{bad");
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+      const rain = fixture.widgets.get("tokyo-rain")({ requestRender: vi.fn() });
+      expect(rain.render(80)).toHaveLength(0);
+      expect(fixture.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/session only/i), "warning");
+      expect(fs.readFileSync(configPath, "utf8")).toBe("{bad");
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+});
+
 describe("public layout and lifecycle contract", () => {
+  it("makes room for the editor on short screens and restores status after growing", async () => {
+    const fixture = makeFixture();
+    fixture.ctx.model = { id: "a-long-model-with-extra-details", provider: "demo", contextWindow: 64000 };
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const tui = { requestRender: vi.fn(), terminal: { rows: 8, columns: 40 } };
+      const editor = fixture.editorFactory(tui, { borderColor: () => "" }, {});
+      const status = fixture.widgets.get("tokyo-status")(tui, theme);
+      editor.setText("one\ntwo\nthree\nfour\nfive\nsix");
+      const input = editor.render(40);
+      const compact = status.render(40);
+      expect(input.length + compact.length).toBeLessThanOrEqual(8);
+      tui.terminal.rows = 32;
+      editor.render(40);
+      const full = status.render(40);
+      expect(full.length).toBeGreaterThan(compact.length);
+      expect(full.at(-1)).toContain("╰");
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
   it("shrinks rain before a multiline editor pushes the dock beyond a short terminal", async () => {
     vi.useFakeTimers();
     vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
@@ -1453,6 +1545,88 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("turn_end", {}, fixture.ctx);
     expect(status.render(500).join("\n")).toContain("↑20 ↓10");
     expect(status.render(500).join("\n")).toContain("$0.02");
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it.each([
+    { input: 50, output: 10, cacheRead: 0, sameLeaf: false },
+    { input: 32, output: 7, cacheRead: 32, sameLeaf: true },
+  ])("uses the persisted reply when another extension lowers its cost (same leaf: $sameLeaf)", async ({ input, output, cacheRead, sameLeaf }) => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    const entries: any[] = [];
+    fixture.ctx.sessionManager.getEntries = () => entries;
+    fixture.ctx.sessionManager.getLeafId = () => sameLeaf ? "fixed" : String(entries.length);
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn(), mode: "regular" }, theme);
+    const usage = { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, cost: { total: 0.40 } };
+    const message = { role: "assistant", timestamp: 123, responseId: "reply", usage };
+    await fixture.emit("message_update", {
+      assistantMessageEvent: { type: "text_delta", partial: message },
+    }, fixture.ctx);
+    await fixture.emit("message_end", { message }, fixture.ctx);
+    expect(status.render(500).join("\n")).toContain("$0.40");
+
+    // Pi runs the remaining message_end hooks before appending the reply.
+    entries.push({
+      type: "message",
+      message: { ...message, usage: { ...usage, input, output, cacheRead, cost: { total: 0.03 } } },
+    });
+    if (sameLeaf) await vi.advanceTimersByTimeAsync(50);
+    const rendered = status.render(500).join("\n");
+    expect(rendered).toContain("$0.03");
+    expect(rendered).toContain(`↑${input} ↓${output}`);
+    if (cacheRead) expect(rendered).toContain("R32 CH50.0%");
+    await fixture.emit("turn_end", {}, fixture.ctx);
+    expect(status.render(500).join("\n")).toContain("$0.03");
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it.each([
+    { responseId: undefined, change: { timestamp: 124 }, cloned: false },
+    { responseId: "original", change: { responseId: "corrected" }, cloned: false },
+    { responseId: "original", change: { responseId: "corrected" }, cloned: true },
+  ])("tracks message_end corrections ($change, cloned: $cloned)", async ({ responseId, change, cloned }) => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    const entries: any[] = [];
+    fixture.ctx.sessionManager.getEntries = () => entries;
+    fixture.ctx.sessionManager.getLeafId = () => String(entries.length);
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn(), mode: "regular" }, theme);
+    const usage = { input: 50, output: 10, cost: { total: 0.40 } };
+    const message = { role: "assistant", timestamp: 123, responseId, usage };
+    // Another extension can supply an intermediate copy to this hook.
+    await fixture.emit("message_end", { message: cloned ? { ...message } : message }, fixture.ctx);
+    Object.assign(message, change, { usage: { ...usage, cost: { total: 0.03 } } });
+    entries.push({ type: "message", message });
+    await fixture.emit("turn_end", cloned ? { message } : {}, fixture.ctx);
+    const rendered = status.render(500).join("\n");
+    expect(rendered).toContain("$0.03");
+    expect(rendered).toContain("↑50 ↓10");
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it.each([
+    { expected: { responseId: "reply", timestamp: 123 }, other: { responseId: "other", timestamp: 123 } },
+    { expected: { timestamp: 123 }, other: { timestamp: 120 } },
+  ])("does not settle a pending reply against an unrelated assistant entry ($other)", async ({ expected, other }) => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    const entries: any[] = [];
+    fixture.ctx.sessionManager.getEntries = () => entries;
+    fixture.ctx.sessionManager.getLeafId = () => String(entries.length);
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn(), mode: "regular" }, theme);
+    const usage = { input: 50, output: 10, cost: { total: 0.40 } };
+    const message = { role: "assistant", ...expected, usage };
+    await fixture.emit("message_end", { message }, fixture.ctx);
+    entries.push({ type: "message", message: { ...message, ...other } });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(status.render(500).join("\n")).toContain("↑100 ↓20");
+    entries.push({ type: "message", message: { ...message, usage: { ...usage, cost: { total: 0.03 } } } });
+    await fixture.emit("turn_end", {}, fixture.ctx);
+    expect(status.render(500).join("\n")).toContain("$0.43");
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 

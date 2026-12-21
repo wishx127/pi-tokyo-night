@@ -98,7 +98,7 @@ type CacheUsage = Pick<
 
 type SessionUsageSummary = {
   stats: SessionStats;
-  assistantStats: SessionStats;
+  assistant: { count: number; responseId?: string; timestamp?: number };
   cacheHitRate: number | undefined;
   incomplete?: boolean;
 };
@@ -252,7 +252,7 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     cacheWrite: 0,
     cost: 0,
   };
-  const assistantStats = { ...stats };
+  const assistant: SessionUsageSummary["assistant"] = { count: 0 };
   let cacheReported = false;
   let latestAssistantCacheValid = false;
   let latestRate: number | undefined;
@@ -261,20 +261,20 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
       getEntries?: () => unknown[];
     };
     if (typeof manager.getEntries !== "function") {
-      return { stats, assistantStats, cacheHitRate: undefined };
+      return { stats, assistant, cacheHitRate: undefined };
     }
     const entries = manager.getEntries();
     for (const candidate of entries) {
       if (typeof candidate !== "object" || candidate === null) continue;
       const entry = candidate as {
         type?: unknown;
-        message?: { role?: unknown; usage?: unknown };
+        message?: { role?: unknown; usage?: unknown; responseId?: string; timestamp?: number };
         usage?: unknown;
       };
-      const assistant =
+      const isAssistant =
         entry.type === "message" && entry.message?.role === "assistant";
       const rawUsage = entry.type === "message" &&
-          (assistant || entry.message?.role === "toolResult")
+          (isAssistant || entry.message?.role === "toolResult")
         ? entry.message?.usage
         : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary")
           ? entry.usage
@@ -284,10 +284,14 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
       const totalsUsage = sessionUsage(rawUsage);
       if (totalsUsage) {
         addUsage(stats, totalsUsage);
-        if (assistant) addUsage(assistantStats, totalsUsage);
+        if (isAssistant) {
+          assistant.count++;
+          assistant.responseId = entry.message?.responseId;
+          assistant.timestamp = entry.message?.timestamp;
+        }
       }
       const nativeCacheUsage = cacheUsage(rawUsage);
-      if (assistant) {
+      if (isAssistant) {
         latestAssistantCacheValid = nativeCacheUsage !== undefined;
         if (!nativeCacheUsage) {
           latestRate = undefined;
@@ -308,11 +312,11 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     }
   } catch (error) {
     handleExtensionError(error, "session usage summary");
-    return { stats, assistantStats, cacheHitRate: undefined, incomplete: true };
+    return { stats, assistant, cacheHitRate: undefined, incomplete: true };
   }
   return {
     stats,
-    assistantStats,
+    assistant,
     cacheHitRate: latestAssistantCacheValid && cacheReported
       ? latestRate
       : undefined,
@@ -358,8 +362,8 @@ export function invalidateSessionStats(ctx: ExtensionContext): void {
 }
 
 /** Standalone usage can arrive before the live assistant reply is persisted. */
-export function getAssistantStats(ctx: ExtensionContext): LiveSessionUsage {
-  return getSessionSummary(ctx).assistantStats;
+export function getAssistantProgress(ctx: ExtensionContext): SessionUsageSummary["assistant"] {
+  return getSessionSummary(ctx).assistant;
 }
 
 function getActiveBranchAssistantTokens(ctx: ExtensionContext): number {

@@ -478,36 +478,46 @@ function sessionPath(filePath: string): string {
 }
 
 function dedupeUsageRecords(sessions: Map<string, SessionUsage>): UsageRecord[] {
-  // Pi names sessions <ISO timestamp>_<session ID>.jsonl. After moving a
-  // directory, only use a filename as a fallback when it is unambiguous.
-  const byName = new Map<string, string | undefined>();
-  for (const [path, session] of sessions) {
-    const name = win32.basename(path).toLowerCase();
-    const match = /^\d{4}-\d\d-\d\dt\d\d-\d\d-\d\d-\d{3}z_(.+)\.jsonl$/.exec(name);
-    if (match) {
-      const matches = match[1] === session.sessionId?.toLowerCase();
-      byName.set(name, matches && !byName.has(name) ? path : undefined);
-    }
+  // A reimported parent may have a new filename. Only trust the ID in a
+  // missing Pi path if a session header confirms it.
+  const byId = new Map<string, string>();
+  for (const [path, { sessionId }] of sessions) {
+    if (sessionId?.trim()) byId.set(sessionId, path);
   }
 
-  // Follow only links in the scan. Siblings can share a deleted parent,
-  // and a malformed cycle must terminate without opening any other files.
+  // /import preserves the session ID even when Pi renames the file. Connect
+  // every copy's ancestry before counting any messages, regardless of scan order.
+  const parents = new Map<string, string>();
+  function rootOf(path: string): string {
+    const id = sessions.get(path)?.sessionId;
+    let root = id?.trim() ? `id:${id}` : path;
+    const chain: string[] = [];
+    while (parents.has(root)) {
+      chain.push(root);
+      root = parents.get(root)!;
+    }
+    for (const key of chain) parents.set(key, root);
+    return root;
+  }
+
+  for (const [path, { parentSession }] of sessions) {
+    if (!parentSession) continue;
+    const target = sessionPath(win32.isAbsolute(parentSession)
+      ? parentSession
+      : resolve(dirname(path), parentSession.replaceAll("\\", "/")));
+    const match = /^\d{4}-\d\d-\d\dt\d\d-\d\d-\d\d-\d{3}z_(.+)\.jsonl$/i.exec(win32.basename(parentSession));
+    const parent = !sessions.has(target) && match ? byId.get(match[1]) ?? target : target;
+    const source = rootOf(path);
+    const destination = rootOf(parent);
+    if (source !== destination) parents.set(source, destination);
+  }
+
   const groups = new Map<string, Set<string>>();
   const result: UsageRecord[] = [];
   for (const [filePath, session] of sessions) {
-    let source = filePath;
-    const chain = new Set<string>();
-    while (!groups.has(source) && !chain.has(source)) {
-      chain.add(source);
-      const parent = sessions.get(source)?.parentSession;
-      if (!parent) break;
-      const target = sessionPath(win32.isAbsolute(parent)
-        ? parent
-        : resolve(dirname(source), parent.replaceAll("\\", "/")));
-      source = sessions.has(target) ? target : byName.get(win32.basename(target).toLowerCase()) ?? target;
-    }
+    const source = rootOf(filePath);
     const seen = groups.get(source) ?? new Set<string>();
-    for (const path of chain) groups.set(path, seen);
+    groups.set(source, seen);
 
     for (const { key, timestamp, provider, model, tokens } of session.records) {
       if (key) {

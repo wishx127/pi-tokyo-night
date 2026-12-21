@@ -84,6 +84,8 @@ pi install npm:@wishx127/pi-tokyo-night
 
 首次运行时，如果 Pi 的 `settings.json` 中已有 Tokyo Night 设置，扩展会自动将其复制到此文件。Neon Studio 中的修改实时生效，手动编辑文件的修改在下次启动 Pi 时加载。未指定的状态模块默认启用。已有配置如果未指定 `rainMode`，会使用手动模式以保留原有雨景设置。
 
+如果无法读取配置，Tokyo Night 会提示一次，保留原文件，后续修改仅在当前会话生效。修复文件后执行 `/reload`，扩展会重新读取文件并恢复保存。重新加载会丢弃临时修改。
+
 下方示例展示全新安装时的默认设置。自动模式会根据 Pi 的活动调整雨景，只有手动模式使用 `rainTickMs` 和 `maxRainDrops`。
 
 ```json
@@ -117,7 +119,7 @@ pi install npm:@wishx127/pi-tokyo-night
 - `pi-tokyo-night.log` 记录 Tokyo Night 自身的错误。
 - `console.log` 记录拦截到的 Pi 和其他扩展的 Console 输出。
 
-两个文件分别限制为 1 MiB。RPC、JSON 和打印模式不受影响。直接写入标准输出、标准错误流，或调用拦截前保存的函数，仍可能影响终端界面。
+两个文件分别限制为 1 MiB。RPC、JSON 和打印模式不受影响。在 Node 允许访问默认 Console 输出流时，扩展也会拦截启动前保存的 Console 方法和从 `node:console` 直接导入的方法。直接写入 `process.stdout` 或 `process.stderr` 仍可能影响终端界面。
 
 ## 🌗 浅色 / 深色自动切换
 

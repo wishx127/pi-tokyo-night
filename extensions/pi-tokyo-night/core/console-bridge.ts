@@ -1,3 +1,4 @@
+import { Writable } from "node:stream";
 import { formatWithOptions, inspect } from "node:util";
 import { appendConsoleLog } from "./error-log";
 
@@ -10,6 +11,36 @@ const shared = globalThis as typeof globalThis & {
 function intercept(target: Console): () => void {
   const restorers: (() => void)[] = [];
   let writing = false;
+  // Node's pre-bound methods (including ESM imports) still use their Console's
+  // output destinations. Leave Pi's process streams and custom sinks alone.
+  for (const key of ["_stdout", "_stderr"] as const) {
+    try {
+      if (!Object.hasOwn(target, key)) continue;
+      const original = Reflect.get(target, key);
+      if (original !== (key === "_stdout" ? process.stdout : process.stderr)) continue;
+      const sink = new Writable({
+        decodeStrings: false,
+        write(chunk, _encoding, done) {
+          if (!shared[BRIDGE_KEY]) {
+            original.write(chunk, done);
+            return;
+          }
+          try {
+            appendConsoleLog(key === "_stdout" ? "STDOUT" : "STDERR", String(chunk).replace(/\r?\n$/, ""));
+          } catch {
+            // Never forward a failed log write to the TUI.
+          }
+          done();
+        },
+      });
+      if (!Reflect.set(target, key, sink)) continue;
+      restorers.push(() => {
+        if (Reflect.get(target, key) === sink) Reflect.set(target, key, original);
+      });
+    } catch {
+      // These destinations are Node internals and may be unavailable.
+    }
+  }
   for (const method of METHODS) {
     let original: Console[typeof method];
     try {
@@ -46,15 +77,17 @@ function intercept(target: Console): () => void {
       continue;
     }
     restorers.push(() => {
-      try {
-        if (target[method] === wrapped) Reflect.set(target, method, original);
-      } catch {
-        // A later extension can lock one method. Restore the rest independently.
-      }
+      if (target[method] === wrapped) Reflect.set(target, method, original);
     });
   }
   return () => {
-    for (const restore of restorers) restore();
+    for (const restore of restorers) {
+      try {
+        restore();
+      } catch {
+        // Another extension can lock one property. Restore the rest independently.
+      }
+    }
   };
 }
 

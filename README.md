@@ -86,6 +86,8 @@ Extension settings are persisted in an extension-owned file:
 
 On first run, the extension copies existing Tokyo Night settings from Pi's `settings.json` if present. Neon Studio applies changes live. Pi loads manual edits to the extension file on the next start. Omitted status modules are enabled by default. Existing configurations without `rainMode` use Manual to preserve their rain settings.
 
+If Tokyo Night cannot read a settings file, it warns you and leaves the file untouched. Changes apply only to the current session. Fix the file and run `/reload` to load it again and resume saving. Reloading discards temporary changes.
+
 The example below shows the defaults for a fresh installation. Auto adjusts rain to Pi activity. Only Manual uses `rainTickMs` and `maxRainDrops`.
 
 ```json
@@ -119,7 +121,7 @@ In both normal and fullscreen TUI sessions, Tokyo Night automatically redirects 
 - `pi-tokyo-night.log` records Tokyo Night's own errors.
 - `console.log` records intercepted Console output from Pi and other extensions.
 
-Each file has its own 1 MiB limit. RPC, JSON and print modes are unaffected. Direct writes to stdout or stderr and functions saved before interception can still reach the terminal.
+Each file has its own 1 MiB limit. RPC, JSON and print modes are unaffected. When Node exposes the default Console streams, the extension also captures methods saved before startup and named imports from `node:console`. Direct writes to `process.stdout` or `process.stderr` can still reach the terminal.
 
 ## 🌗 Light / Dark auto-switching
 

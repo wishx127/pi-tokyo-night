@@ -7,6 +7,7 @@ import {
   vi,
 } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import nodeConsole, { log as importedLog, warn as importedWarn } from "node:console";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -963,6 +964,60 @@ describe("Tokyo Night session logging", () => {
     for (const method of methods) {
       expect(external.split("outside-" + method + "!")).toHaveLength(2);
       expect(external).toContain("] " + method.toUpperCase() + " ");
+    }
+  });
+
+  it("captures previously bound and imported Node Console methods without replacing process streams", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const cached = nodeConsole.log.bind(nodeConsole);
+    const stdout = process.stdout.write;
+    const stderr = process.stderr.write;
+    const originalOut = Reflect.get(nodeConsole, "_stdout");
+    const originalErr = Reflect.get(nodeConsole, "_stderr");
+    vi.stubGlobal("console", nodeConsole);
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      cached("bound before startup");
+      importedLog("imported %d", 123);
+      importedWarn("imported warning");
+      expect(process.stdout.write).toBe(stdout);
+      expect(process.stderr.write).toBe(stderr);
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      vi.unstubAllGlobals();
+    }
+    expect(Reflect.get(nodeConsole, "_stdout")).toBe(originalOut);
+    expect(Reflect.get(nodeConsole, "_stderr")).toBe(originalErr);
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
+    for (const message of ["bound before startup", "imported 123", "imported warning"]) {
+      expect(external.split(message)).toHaveLength(2);
+    }
+  });
+
+  it("forwards a cached Console destination after shutdown and keeps later destinations", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const isolated = Object.create(console);
+    const later = { write: vi.fn() };
+    Object.assign(isolated, { _stdout: process.stdout, _stderr: later });
+    vi.stubGlobal("console", isolated);
+    let cached;
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      cached = isolated._stdout;
+      expect(cached).not.toBe(process.stdout);
+      expect(isolated._stderr).toBe(later);
+      isolated._stdout = later;
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      vi.unstubAllGlobals();
+    }
+    expect(isolated._stdout).toBe(later);
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      cached.write("after shutdown");
+      expect(write.mock.calls[0]?.[0]).toBe("after shutdown");
+    } finally {
+      write.mockRestore();
     }
   });
 

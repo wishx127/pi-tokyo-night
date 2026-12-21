@@ -1,8 +1,9 @@
+import { stripVTControlCharacters } from "node:util";
 import {
   CustomEditor,
   type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import type { TokyoConfigManager } from "../core/config";
 import { handleExtensionError } from "../core/errors";
@@ -34,8 +35,9 @@ export class BorderlessEditor extends CustomEditor {
   private readonly dependencies: BorderlessEditorDependencies;
   private readonly tuiRef: TUI;
   private readonly emptyBorderColor = () => "";
+  private statusRows = Infinity;
   private disposed = false;
-  private mouseLayout?: MouseBounds & { layoutWidth: number; bottomBorder: number };
+  private mouseLayout?: MouseBounds & { layoutWidth: number; bottomBorder: number; menuOffset: number };
 
   constructor(
     tui: TUI,
@@ -64,9 +66,9 @@ export class BorderlessEditor extends CustomEditor {
         return handleMouse({
           ...event,
           x,
-          y: y + (y + 1 >= layout.bottomBorder ? 2 : 1),
+          y: y + (y + 1 >= layout.bottomBorder ? 2 + layout.menuOffset : 1),
           width: layout.layoutWidth,
-          height: layout.height + 2,
+          height: layout.height + 2 + layout.menuOffset,
         });
       };
     }
@@ -81,6 +83,7 @@ export class BorderlessEditor extends CustomEditor {
   }
 
   render(width: number): string[] {
+    this.statusRows = Infinity;
     try {
       // Pi may copy the default editor appearance into a custom editor after
       // the factory returns. Re-assert the public borderColor field just
@@ -99,14 +102,9 @@ export class BorderlessEditor extends CustomEditor {
           role: getMainSurfaceFrameRole(config.panel),
           palette: this.dependencies.getPalette?.(),
         });
-        return isFullscreenTui(this.tuiRef)
-          ? this.renderFullscreenDockLines(lines, width)
-          : lines;
+        return this.renderDockLines(lines, width);
       }
-      return this.renderFullscreenDockLines(
-        this.renderEditorMode(width),
-        width,
-      );
+      return this.renderDockLines(this.renderEditorMode(width), width);
     } catch (error) {
       handleExtensionError(error, "BorderlessEditor render");
       return isFullscreenTui(this.tuiRef)
@@ -125,8 +123,24 @@ export class BorderlessEditor extends CustomEditor {
     if (origin && lines.length >= 2) {
       const bottomBorder = lines.findIndex((line, index) => index > 0 && line.length === 0);
       if (bottomBorder !== -1) {
-        this.mouseLayout = { ...origin, width, height: lines.length - 2, layoutWidth, bottomBorder };
-        lines = [...lines.slice(1, bottomBorder), ...lines.slice(bottomBorder + 1)];
+        const input = lines.slice(1, bottomBorder);
+        let menu = lines.slice(bottomBorder + 1);
+        let menuOffset = 0;
+        const rows = this.tuiRef.terminal?.rows;
+        if (menu.length && Number.isFinite(rows) && rows > 0) {
+          // Pi fixes the menu size when it opens. Scroll its rendered window
+          // around the selected row without replacing the list on resize.
+          const overhead = isFullscreenTui(this.tuiRef)
+            ? 2 + Number(this.dependencies.config.get().editorFrame) : 0;
+          const available = Math.max(0, Math.floor(rows) - overhead - input.length);
+          if (menu.length > available) {
+            const selected = menu.findIndex((line) => stripVTControlCharacters(line).trimStart().startsWith("→ "));
+            menuOffset = Math.max(0, selected - available + 1);
+            menu = menu.slice(menuOffset, menuOffset + available);
+          }
+        }
+        lines = [...input, ...menu];
+        this.mouseLayout = { ...origin, width, height: lines.length, layoutWidth, bottomBorder, menuOffset };
       } else {
         lines = lines.slice(1);
       }
@@ -136,20 +150,41 @@ export class BorderlessEditor extends CustomEditor {
       : lines.map((line) => truncateToWidth(line, width, ""));
   }
 
-  /**
-   * Pi fullscreen reserves a minimum-height editor dock. Compose Tokyo status
-   * into the same component so the host cannot pad between editor content and
-   * the below-editor status widget.
-   */
-  private renderFullscreenDockLines(lines: string[], width: number): string[] {
-    if (!isFullscreenTui(this.tuiRef)) return lines;
+  /** Regular mode renders the status widget separately, after the editor. */
+  fitStatusLines(lines: string[]): string[] {
+    if (lines.length <= this.statusRows) return lines;
+    // In the last available row prefer a status line to a decorative edge.
+    if (this.statusRows < 2 || !this.dependencies.config.get().editorFrame) {
+      return lines.slice(0, this.statusRows);
+    }
+    return [...lines.slice(0, this.statusRows - 1), lines[lines.length - 1]];
+  }
+
+  private renderDockLines(lines: string[], width: number): string[] {
+    const fullscreen = isFullscreenTui(this.tuiRef);
+    const rows = this.tuiRef.terminal?.rows;
+    const { editorFrame, panel } = this.dependencies.config.get();
+    if (Number.isFinite(rows) && rows > 0) {
+      // Rain owns the shared top edge when enabled. Fullscreen also reserves
+      // one transcript row and a spacer above the widgets.
+      const reserved = (editorFrame && panel ? 1 : 0) + (fullscreen ? 2 : 0);
+      this.statusRows = Math.max(0, Math.floor(rows) - reserved - lines.length);
+      if (!fullscreen && lines.length > rows) {
+        // Pi scrolls the regular screen to the last row. Limit trailing
+        // autocomplete entries when even the editor alone is too tall.
+        const cursor = lines.findIndex((line) => line.includes(CURSOR_MARKER));
+        if (cursor >= 0) return lines.slice(0, cursor + rows);
+      }
+    }
+    if (!fullscreen || this.statusRows === 0) return lines;
+    // Compose fullscreen status inside Pi's minimum-height editor dock.
     return composeFrameDock({
       width,
       lines,
-      frameEnabled: this.dependencies.config.get().editorFrame,
+      frameEnabled: editorFrame,
       palette: this.dependencies.getPalette?.(),
       renderBottom: () =>
-        this.dependencies.renderFullscreenStatus?.(width) ?? [],
+        this.fitStatusLines(this.dependencies.renderFullscreenStatus?.(width) ?? []),
       recoverLines: () => this.fillFullscreenDockRows(lines, width),
       onBottomError: (error) => {
         handleExtensionError(error, "BorderlessEditor fullscreen status render");
