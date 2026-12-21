@@ -17,6 +17,7 @@ const TOKYO_NIGHT_LOG_MAX_PENDING_BYTES = TOKYO_NIGHT_LOG_MAX_BYTES;
 const TOKYO_NIGHT_LOG_MAX_ENTRIES = 2_048;
 const TOKYO_NIGHT_LOG_MAX_PATHS = 128;
 const GLOBAL_WRITER_KEY = Symbol.for("pi-tokyo-night.console-log-writer");
+const CONSOLE_WRITER_KEY = Symbol.for("pi-tokyo-night.external-console-writer");
 
 export interface TokyoNightErrorSinkOptions {
   logFilePath?: string;
@@ -61,11 +62,12 @@ interface LogWriterState {
   flushWaiters: Set<LogFlushWaiter>;
 }
 
-function getLogWriterState(): LogWriterState {
+function getLogWriterState(key: typeof GLOBAL_WRITER_KEY | typeof CONSOLE_WRITER_KEY = GLOBAL_WRITER_KEY): LogWriterState {
   const globalObject = globalThis as typeof globalThis & {
     [GLOBAL_WRITER_KEY]?: LogWriterState;
+    [CONSOLE_WRITER_KEY]?: LogWriterState;
   };
-  return globalObject[GLOBAL_WRITER_KEY] ??= {
+  return globalObject[key] ??= {
     pending: new Map(),
     pendingBytes: 0,
     inFlight: undefined,
@@ -188,8 +190,7 @@ function hasRecentPath(paths: Set<string>, value: string): boolean {
   return true;
 }
 
-function appendLogLine(filePath: string, line: string): void {
-  const state = getLogWriterState();
+function appendLogLine(filePath: string, line: string, state = getLogWriterState()): void {
   if (hasRecentPath(state.disabledFiles, filePath)) return;
   const sequence = ++state.lastSequence;
   const boundedLine = limitLogEntry(line, TOKYO_NIGHT_LOG_MAX_PENDING_BYTES);
@@ -374,12 +375,28 @@ function scheduleLogDrain(state: LogWriterState): void {
   });
 }
 
-export async function flushErrorLogWrites(): Promise<void> {
-  const state = getLogWriterState();
-  await new Promise<void>((resolve) => {
+function flushWriter(state: LogWriterState): Promise<void> {
+  return new Promise<void>((resolve) => {
     state.flushWaiters.add({ sequence: state.lastSequence, resolve });
     settleLogFlushWaiters(state);
   });
+}
+
+export function flushErrorLogWrites(): Promise<void> {
+  return flushWriter(getLogWriterState());
+}
+
+// A noisy extension must not evict pending Tokyo Night errors.
+export function appendConsoleLog(level: string, message: string): void {
+  appendLogLine(
+    path.join(getAgentDir(), "pi-tokyo-night-console.log"),
+    `[${new Date().toISOString()}] ${level} ${message}\n`,
+    getLogWriterState(CONSOLE_WRITER_KEY),
+  );
+}
+
+export function flushConsoleLogWrites(): Promise<void> {
+  return flushWriter(getLogWriterState(CONSOLE_WRITER_KEY));
 }
 
 export function createTokyoNightErrorSink(

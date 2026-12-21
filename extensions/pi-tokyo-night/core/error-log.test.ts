@@ -20,6 +20,7 @@ import {
   TOKYO_NIGHT_LOG_MAX_BYTES,
 } from "./error-log";
 import { TokyoConfigManager } from "./config";
+import { handleExtensionError } from "./errors";
 import { registerTokyoNightExtension } from "../extension";
 
 function deferred() {
@@ -920,20 +921,155 @@ function makeIntegrationFixture(mode: SessionMode) {
 }
 
 describe("Tokyo Night session logging", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
+  const methods = ["log", "info", "debug", "trace", "warn", "error", "dir", "dirxml"] as const;
+  let agentDir: string;
+
+  beforeEach(async () => {
+    agentDir = await mkdtemp(path.join(os.tmpdir(), "tokyo-night-session-log-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
     vi.spyOn(TokyoConfigManager.prototype, "read").mockImplementation(async () => {});
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(agentDir, { recursive: true, force: true });
   });
 
-  it.each(["tui", "rpc", "json", "print"] as const)(
+  it("keeps Console output off the TUI and flushes it separately from Tokyo Night errors", async () => {
+    const spies = methods.map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
+    const fixture = makeIntegrationFixture("tui");
+    expect(console.log).toBe(spies[0]);
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      for (const method of methods) console[method]("outside-" + method + "!");
+      console.warn("external %s %d", "message", 7);
+      console.error("[pi-tokyo-night] outside with a matching prefix");
+      handleExtensionError(new Error("panel failed"), "internal render");
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    for (const [index, method] of methods.entries()) {
+      expect(spies[index]).not.toHaveBeenCalled();
+      expect(console[method]).toBe(spies[index]);
+    }
+    const own = await readFile(getTokyoNightLogPath(agentDir), "utf8");
+    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    expect(own).toContain("internal render: Error: panel failed");
+    expect(own).not.toContain("outside");
+    expect(external).not.toContain("panel failed");
+    expect(external).toContain("WARN external message 7");
+    expect(external).toContain("ERROR [pi-tokyo-night] outside with a matching prefix");
+    for (const method of methods) {
+      expect(external.split("outside-" + method + "!")).toHaveLength(2);
+      expect(external).toContain("] " + method.toUpperCase() + " ");
+    }
+  });
+
+  it("blocks console.clear and keeps the remaining methods usable if one is read-only", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const clear = vi.fn();
+    const log = vi.fn();
+    const isolated = Object.create(console);
+    Object.assign(isolated, { clear, log });
+    Object.defineProperty(isolated, "debug", { value: vi.fn(), writable: false });
+    vi.stubGlobal("console", isolated);
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      console.clear();
+      console.log("still captured");
+      Object.defineProperty(isolated, "warn", { writable: false });
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      expect(console.clear).toBe(clear);
+      expect(console.log).toBe(log);
+      expect(clear).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+      const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+      expect(external).toContain("still captured");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("routes cached wrappers to the active TUI only while it is running", async () => {
+    const original = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fixture = makeIntegrationFixture("tui");
+    await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+    const cached = console.log;
+    await fixture.emit("session_shutdown", { reason: "reload" }, fixture.ctx);
+    try {
+      await fixture.emit("session_start", { reason: "reload" }, fixture.ctx);
+      cached("cached while active");
+      expect(original).not.toHaveBeenCalled();
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    cached("after shutdown");
+    expect(original).toHaveBeenCalledWith("after shutdown");
+    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    expect(external).toContain("cached while active");
+    expect(external).not.toContain("after shutdown");
+  });
+
+  it("does not evict a pending Tokyo Night error when the Console queue overflows", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const fixture = makeIntegrationFixture("tui");
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      handleExtensionError("keep this error", "render");
+      console.log("x".repeat(TOKYO_NIGHT_LOG_MAX_BYTES));
+      console.log("last external message");
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    const own = await readFile(getTokyoNightLogPath(agentDir), "utf8");
+    expect(own).toContain("keep this error");
+    expect(own).not.toContain("dropped");
+    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    expect(external).toContain("last external message");
+    expect(Buffer.byteLength(external)).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
+  });
+
+  it("keeps a replacement session protected when an older runtime shuts down", async () => {
+    const original = vi.spyOn(console, "log").mockImplementation(() => {});
+    const first = makeIntegrationFixture("tui");
+    const second = makeIntegrationFixture("tui");
+    try {
+      await first.emit("session_start", { reason: "startup" }, first.ctx);
+      await second.emit("session_start", { reason: "reload" }, second.ctx);
+      await first.emit("session_shutdown", { reason: "reload" }, first.ctx);
+      console.log("after reload");
+      expect(original).not.toHaveBeenCalled();
+    } finally {
+      await second.emit("session_shutdown", { reason: "quit" }, second.ctx);
+    }
+    expect(console.log).toBe(original);
+    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    expect(external.split("after reload")).toHaveLength(2);
+  });
+
+  it("releases the console on a non-interactive switch and preserves newer wrappers", async () => {
+    const original = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fixture = makeIntegrationFixture("tui");
+    const rpc = makeIntegrationFixture("rpc");
+    const before = console.warn;
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      expect(console.log).not.toBe(original);
+      const later = vi.fn();
+      console.warn = later;
+      await fixture.emit("session_start", { reason: "switch" }, rpc.ctx);
+      expect(console.log).toBe(original);
+      expect(console.warn).toBe(later);
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, rpc.ctx);
+      console.warn = before;
+    }
+  });
+
+  it.each(["rpc", "json", "print"] as const)(
     "leaves other extensions' console output alone during %s sessions",
     async (mode) => {
-      const methods = ["log", "info", "debug", "trace", "warn", "error"] as const;
       const spies = methods.map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
       const fixture = makeIntegrationFixture(mode);
       try {

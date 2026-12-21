@@ -110,6 +110,15 @@ pi install npm:@wishx127/pi-tokyo-night
 }
 ```
 
+### 交互会话日志
+
+普通和全屏 TUI 会话都会自动拦截全局 `console` 输出，避免日志覆盖输入框或状态栏。日志分开保存在 Pi 的配置目录中，默认为 `~/.pi/agent`，可通过 `PI_CODING_AGENT_DIR` 指定。
+
+- `pi-tokyo-night.log` 记录 Tokyo Night 自身的错误。
+- `pi-tokyo-night-console.log` 记录拦截到的 Pi 和其他扩展的 Console 输出。
+
+两个文件分别限制为 1 MiB。RPC、JSON 和打印模式不受影响。直接写入标准输出、标准错误流，或调用拦截前保存的函数，仍可能影响终端界面。
+
 ## 🌗 浅色 / 深色自动切换
 
 此软件包包含两个主题：`tokyo-night-dark` 和 `tokyo-night-light`。

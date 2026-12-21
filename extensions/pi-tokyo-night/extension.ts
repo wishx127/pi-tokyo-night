@@ -8,9 +8,10 @@ import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { Text } from "@earendil-works/pi-tui";
 import { readUsageHistory } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
+import { installConsoleBridge } from "./core/console-bridge";
 import { detectTerminalTheme } from "./core/terminal-theme";
 import { observeTerminalRecovery } from "./core/terminal-recovery";
-import { EXT_PREFIX, flushErrorLogWrites } from "./core/error-log";
+import { EXT_PREFIX, flushConsoleLogWrites, flushErrorLogWrites } from "./core/error-log";
 import {
   handleExtensionError,
   isStaleExtensionContextError,
@@ -317,6 +318,7 @@ export function registerTokyoNightExtension(
   const codexUsageStore = createCodexUsageStore();
   const observeRecovery = dependencies.observeTerminalRecovery ?? observeTerminalRecovery;
   const errorSink = dependencies.errorSink ?? handleExtensionError;
+  let consoleOwner: { identityKey: string; release: () => void } | undefined;
   const sessionsByIdentity = new Map<string, SessionState>();
   let activeSession: SessionState | null = null;
   let activeNeonStudio: {
@@ -1254,6 +1256,12 @@ export function registerTokyoNightExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
+    if (isInteractive(ctx)) {
+      consoleOwner = { identityKey, release: installConsoleBridge() };
+    } else {
+      consoleOwner?.release();
+      consoleOwner = undefined;
+    }
     if (!compatibility.supported) {
       if (!compatibilityWarningShown) {
         const warning = `Pi ${compatibility.version} is below the supported minimum ${compatibility.minimum}; interactive UI resources will not be registered.`;
@@ -1667,6 +1675,7 @@ export function registerTokyoNightExtension(
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
+    const owner = consoleOwner;
     try {
       const session = sessionsByIdentity.get(identityKey);
       if (!session) {
@@ -1682,7 +1691,11 @@ export function registerTokyoNightExtension(
     } finally {
       await sessionRetirement;
       await waitForPanelSaves();
-      await flushErrorLogWrites();
+      if (owner?.identityKey === identityKey && owner === consoleOwner) {
+        owner.release();
+        consoleOwner = undefined;
+      }
+      await Promise.all([flushErrorLogWrites(), flushConsoleLogWrites()]);
     }
   });
 }
