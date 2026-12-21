@@ -48,7 +48,7 @@ After restarting Pi, the extension loads automatically. Use `/tokyo-night` to co
 /tokyo-night off      # disable the rain panel
 ```
 
-Codex usage is shown in the status bar only when `codexQuota` is enabled and the session is using a Codex-compatible model over `transport=sse`.
+Enable Provider Limit (`statusModules.quota`) and Codex Limit (`codexQuota`) to show Codex usage. The status bar updates when Pi receives `x-codex-*` quota headers from a Codex-compatible model. If those headers are missing, try setting Pi's `transport` to `sse`.
 
 Kimi Code usage (5-hour rolling window + weekly quota) is shown only when `kimiQuota` is enabled and the active `kimi-coding` model uses Kimi's official `https://api.kimi.com` endpoint.
 
@@ -61,9 +61,9 @@ Kimi Code usage (5-hour rolling window + weekly quota) is shown only when `kimiQ
 | Left     | Thinking    | Thinking level (off / minimal / low / medium / high / xhigh / max)                |
 | Left     | Path        | Shortened working directory                                                       |
 | Left     | Branch      | Current Git branch (hidden when not in a repo)                                    |
-| Right    | Codex Limit | Codex quota / reset status (SSE + Codex-compatible models only)                   |
+| Right    | Codex Limit | Codex quota and reset time from response headers                                  |
 | Right    | Kimi Limit  | Kimi Code 5h window + weekly quota with reset countdown (kimi-coding models only) |
-| Right    | Tokens      | Pi-native `↑` input / `↓` output / `R` cache-read / `W` cache-write session totals and latest-request `CH` |
+| Right    | Tokens      | Session totals for `↑` input, `↓` output, `R` cache reads and `W` cache writes, plus the latest cache hit rate (`CH`) and output tokens per second (`TPS`) when available |
 | Right    | Cost        | Session cost                                                                      |
 | Right    | Progress    | Context window usage bar with percentage (`?` while Pi reports usage as unknown)  |
 
@@ -84,9 +84,9 @@ Extension settings are persisted in an extension-owned file:
 - **Windows:** `%USERPROFILE%\.pi\agent\extensions\pi-tokyo-night.json`
 - **macOS / Linux:** `~/.pi/agent/extensions/pi-tokyo-night.json`
 
-Existing settings are copied here automatically on first run. Neon Studio applies extension settings and pinned Dark/Light themes live; The file remains available for manual editing, with unspecified status modules enabled by default. Manually edited values are loaded on the next Pi start:
+On first run, the extension copies existing Tokyo Night settings from Pi's `settings.json` if present. Neon Studio applies changes live. Pi loads manual edits to the extension file on the next start. Omitted status modules are enabled by default. Existing configurations without `rainMode` use Manual to preserve their rain settings.
 
-The Usage module reads local Pi session JSONL files on demand and makes no network requests. Its trend and model distribution use directly attributable assistant-message tokens: `input + output + cacheWrite`; cache reads and un-attributable tool/summary usage are excluded. It offers 3/7/30-day and All Conversations ranges, plotting the five largest model series and an Other series when needed—there is no Total chart series. Parsed token metadata is cached by session-file size and mtime; prompt/content text is never cached. Use `←/→` to change the period, `↑/↓` to select a legend row, `Enter`/`Space` to toggle that series; the Y axis remains fixed for the selected period while hidden lines are omitted. The X axis shows start/middle/end dates when space permits, otherwise start/end.
+The example below shows the defaults for a fresh installation. Auto adjusts rain to Pi activity. Only Manual uses `rainTickMs` and `maxRainDrops`.
 
 ```json
 {
@@ -106,8 +106,8 @@ The Usage module reads local Pi session JSONL files on demand and makes no netwo
     "context": true
   },
   "rainMode": "auto",
-  "rainRows": 3,
-  "rainTickMs": 130,
+  "rainRows": 8,
+  "rainTickMs": 50,
   "maxRainDrops": 25
 }
 ```
@@ -128,13 +128,13 @@ The first name is used for light terminals and the second for dark terminals. Pi
 
 ### Customizing colors
 
-Edit the theme file to change any color. All color variables are defined in the `vars` block:
+Edit shared colors in the theme's `vars` block. Some entries in `colors` use hex values directly. The following excerpt shows three variables from the dark theme.
 
 ```json
 {
   "vars": {
     "cyan": "#7dcfff",
-    "blue": "#7aa2f7",
+    "magenta": "#bb9af7",
     "green": "#9ece6a",
     ...
   }

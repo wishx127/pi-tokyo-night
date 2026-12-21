@@ -48,7 +48,7 @@ pi install npm:@wishx127/pi-tokyo-night
 /tokyo-night off      # 禁用雨景面板
 ```
 
-只有在启用 `codexQuota`，且当前会话使用通过 `transport=sse` 连接的 Codex 兼容模型时，状态栏才会显示 Codex 用量。
+启用提供商限额（`statusModules.quota`）和 Codex 限额（`codexQuota`）后，Pi 收到 Codex 兼容模型返回的 `x-codex-*` 配额响应头时，状态栏会更新 Codex 用量。如果未收到这些响应头，可以尝试将 Pi 的 `transport` 设为 `sse`。
 
 只有在启用 `kimiQuota`，且当前 `kimi-coding` 模型使用 Kimi 官方 `https://api.kimi.com` 端点时，状态栏才会显示 Kimi Code 用量（5 小时滚动窗口和每周配额）。
 
@@ -60,9 +60,9 @@ pi install npm:@wishx127/pi-tokyo-night
 | 左侧 | 思考       | 思考等级（off / minimal / low / medium / high / xhigh / max）         |
 | 左侧 | 路径       | 缩短后的工作目录                                                      |
 | 左侧 | 分支       | 当前 Git 分支（非 Git 仓库时隐藏）                                   |
-| 右侧 | Codex 限额 | Codex 配额/重置状态（仅限 SSE + Codex 兼容模型）                      |
+| 右侧 | Codex 限额 | 从响应头读取的 Codex 配额和重置时间                                  |
 | 右侧 | Kimi 限额  | Kimi Code 5 小时窗口、每周配额与重置倒计时（仅限 `kimi-coding`）       |
-| 右侧 | Tokens     | 按 Pi 原生 `↑` 输入 / `↓` 输出 / `R` 缓存读 / `W` 缓存写分项显示全 Session 总量及最近请求 `CH` |
+| 右侧 | Tokens     | 会话累计的 `↑` 输入、`↓` 输出、`R` 缓存读取和 `W` 缓存写入量，以及可用时显示的最近一次缓存命中率（`CH`）和每秒输出 Token 数（`TPS`） |
 | 右侧 | 费用       | 会话费用                                                              |
 | 右侧 | 进度       | 带百分比的上下文窗口使用进度条（Pi 报告用量未知时显示 `?`）            |
 
@@ -82,9 +82,9 @@ pi install npm:@wishx127/pi-tokyo-night
 - **Windows：** `%USERPROFILE%\.pi\agent\extensions\pi-tokyo-night.json`
 - **macOS / Linux：** `~/.pi/agent/extensions/pi-tokyo-night.json`
 
-首次运行时，现有设置会自动复制到此文件。Neon Studio 会实时应用扩展设置以及固定的深色/浅色主题；该文件仍可手动编辑，未指定的状态模块默认启用。手动编辑的值会在下一次启动 Pi 时加载：
+首次运行时，如果 Pi 的 `settings.json` 中已有 Tokyo Night 设置，扩展会自动将其复制到此文件。Neon Studio 中的修改实时生效，手动编辑文件的修改在下次启动 Pi 时加载。未指定的状态模块默认启用。已有配置如果未指定 `rainMode`，会使用手动模式以保留原有雨景设置。
 
-Usage 模块按需读取本机 Pi 会话 JSONL 文件，不会发起网络请求。趋势和模型分布仅使用可可靠归属到 assistant 消息的 `input + output + cacheWrite`；不计入缓存读取及无法归属模型的 tool/summary 用量。它支持最近 3/7/30 天及全部对话范围，仅显示 Token 用量最高的 5 个模型，以及必要时的 Other 系列，不显示 Total 曲线。已解析的 Token 元数据会按会话文件大小和修改时间缓存，绝不缓存 prompt 或对话内容。使用 `←/→` 切换时间范围，`↑/↓` 选择图例，`Enter`/`Space` 显示或隐藏对应系列；Y 轴在当前时间范围内保持固定，只隐藏被取消的曲线。X 轴空间足够时显示起点/中点/终点日期，否则显示起点/终点。
+下方示例展示全新安装时的默认设置。自动模式会根据 Pi 的活动调整雨景，只有手动模式使用 `rainTickMs` 和 `maxRainDrops`。
 
 ```json
 {
@@ -104,8 +104,8 @@ Usage 模块按需读取本机 Pi 会话 JSONL 文件，不会发起网络请求
     "context": true
   },
   "rainMode": "auto",
-  "rainRows": 3,
-  "rainTickMs": 130,
+  "rainRows": 8,
+  "rainTickMs": 50,
   "maxRainDrops": 25
 }
 ```
@@ -126,13 +126,13 @@ Usage 模块按需读取本机 Pi 会话 JSONL 文件，不会发起网络请求
 
 ### 自定义颜色
 
-编辑主题文件即可修改任意颜色。所有颜色变量都定义在 `vars` 代码块中：
+可在主题文件的 `vars` 中修改共用颜色。`colors` 中的部分条目直接使用十六进制色值。
 
 ```json
 {
   "vars": {
     "cyan": "#7dcfff",
-    "blue": "#7aa2f7",
+    "magenta": "#bb9af7",
     "green": "#9ece6a",
     ...
   }

@@ -34,6 +34,7 @@ function makeEditor(
   editorFrame = true,
   tui: { requestRender: (...args: any[]) => void; mode?: "regular" | "fullscreen" } = { requestRender: vi.fn() },
   renderFullscreenStatus?: (width: number) => string[],
+  paddingX = 0,
 ) {
   const config = { get: vi.fn(() => configShape(panel, editorFrame)) };
   const editor = new BorderlessEditor(
@@ -45,6 +46,7 @@ function makeEditor(
       getPalette: () => palette,
       renderFullscreenStatus,
     },
+    { paddingX },
   );
   return { editor, config, tui };
 }
@@ -159,6 +161,50 @@ describe("BorderlessEditor public composition", () => {
 
     expect(renderFullscreenStatus).not.toHaveBeenCalled();
     expect(lines).toHaveLength(1);
+  });
+
+  it("wraps typed text inside the narrow frame using Pi's editor layout", () => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(true, true, tui);
+    editor.setText("ABCDEFGH");
+
+    const lines = editor.render(8);
+
+    expect(lines.every((line) => visibleWidth(line) === 8)).toBe(true);
+    expect(lines.join("").replace(/[^A-Z]/g, "")).toBe("ABCDEFGH");
+  });
+
+  it.each([
+    [true, 0, 4], [true, 1, 5], [true, 3, 12],
+    [false, 0, 5], [false, 1, 6],
+  ] as const)("keeps wide text in narrow editors (frame=%s, padding=%i, width=%i)", (frame, padding, width) => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(true, frame, tui, undefined, padding);
+    editor.setText("你好世界");
+
+    const lines = editor.render(width);
+
+    expect(error).not.toHaveBeenCalled();
+    expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+    expect(lines.join("").replace(/[^你好世界]/g, "")).toBe("你好世界");
+    if (frame) expect(lines.every((line) => line.includes("│"))).toBe(true);
+  });
+
+  it("bounds wide text even when no full grapheme fits", () => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    for (const frame of [true, false]) {
+      const { editor } = makeEditor(true, frame, tui);
+      editor.setText("你好世界");
+      for (const width of [1, 2, 3]) {
+        expect(editor.render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
+      }
+    }
+    expect(error).not.toHaveBeenCalled();
   });
 
   it("keeps the shared top and side edges through the narrow regular fallback", () => {

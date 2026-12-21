@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   type ExtensionContext,
@@ -99,6 +100,7 @@ type SessionUsageSummary = {
   stats: SessionStats;
   assistantStats: SessionStats;
   cacheHitRate: number | undefined;
+  incomplete?: boolean;
 };
 
 type StatsCacheEntry = {
@@ -306,7 +308,7 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     }
   } catch (error) {
     handleExtensionError(error, "session usage summary");
-    return { stats, assistantStats, cacheHitRate: undefined };
+    return { stats, assistantStats, cacheHitRate: undefined, incomplete: true };
   }
   return {
     stats,
@@ -341,19 +343,14 @@ function getSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     ) return cached.summary;
 
     const summary = calculateSessionSummary(ctx);
-    sessionStatsCache.set(manager, { sessionId, leafId, summary });
+    if (!summary.incomplete) {
+      sessionStatsCache.set(manager, { sessionId, leafId, summary });
+    }
     return summary;
   } catch (error) {
     handleExtensionError(error, "session usage summary cache");
     return calculateSessionSummary(ctx);
   }
-}
-
-/** Mirror Pi's native Footer calculation for the latest Assistant request. */
-export function getLatestCacheHitRate(
-  ctx: ExtensionContext,
-): number | undefined {
-  return getSessionSummary(ctx).cacheHitRate;
 }
 
 export function invalidateSessionStats(ctx: ExtensionContext): void {
@@ -363,10 +360,6 @@ export function invalidateSessionStats(ctx: ExtensionContext): void {
 /** Standalone usage can arrive before the live assistant reply is persisted. */
 export function getAssistantStats(ctx: ExtensionContext): LiveSessionUsage {
   return getSessionSummary(ctx).assistantStats;
-}
-
-export function getSessionStats(ctx: ExtensionContext): LiveSessionUsage {
-  return getSessionSummary(ctx).stats;
 }
 
 function getActiveBranchAssistantTokens(ctx: ExtensionContext): number {
@@ -625,23 +618,22 @@ function buildStatusLayout(
   liveUsage?: LiveSessionUsage,
   outputTps?: number,
 ): StatusLayout {
-  const icons = resolveIcons(config.get().iconMode);
+  const settings = config.get();
+  const icons = resolveIcons(settings.iconMode);
   const palette = createTokyoNightPalette(theme);
   const statusModules: StatusModulesConfig = {
     ...DEFAULT_STATUS_MODULES,
-    ...(config.get().statusModules ?? {}),
+    ...(settings.statusModules ?? {}),
   };
   const stretchSides = Object.values(statusModules).some((visible) => !visible);
   const getContextUsage = (
     ctx as unknown as { getContextUsage?: ContextUsageGetter }
   ).getContextUsage;
-  const needsSessionStats = statusModules.tokens || statusModules.cost;
-  const sessionStats: LiveSessionUsage = needsSessionStats
-    ? getSessionStats(ctx)
-    : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-  const cacheHitRate = statusModules.tokens
-    ? getLatestCacheHitRate(ctx)
+  const summary = statusModules.tokens || statusModules.cost
+    ? getSessionSummary(ctx)
     : undefined;
+  const sessionStats = summary?.stats ??
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
   const input = sessionStats.input + (liveUsage?.input ?? 0);
   const output = sessionStats.output + (liveUsage?.output ?? 0);
   const cacheRead = sessionStats.cacheRead + (liveUsage?.cacheRead ?? 0);
@@ -657,7 +649,7 @@ function buildStatusLayout(
 
   let maxCtx = 128000;
   if (ctx.model?.contextWindow) maxCtx = ctx.model.contextWindow;
-  let pct: number | null = 0;
+  let pct: number | null = null;
 
   if (statusModules.context && typeof getContextUsage === "function") {
     try {
@@ -727,23 +719,22 @@ function buildStatusLayout(
     });
   }
 
-  // Provider quota usage: Codex via response headers (only when directly
-  // connected to official Codex/GPT), Kimi via polled usages API — both
-  // render through the shared LIMIT module.
+  // Codex-compatible models supply quota headers. Kimi polls its official API.
   const codexModule = buildLimitModule(
-    config.get().codexQuota && isCodexModel(ctx.model)
+    statusModules.quota && settings.codexQuota && isCodexModel(ctx.model)
       ? codexUsageStore?.getSnapshot()
       : undefined,
   );
   const kimiModule = buildLimitModule(
-    config.get().kimiQuota && isKimiUsageOriginAllowed(ctx.model)
+    statusModules.quota && settings.kimiQuota && isKimiUsageOriginAllowed(ctx.model)
       ? kimiUsageStore?.getSnapshot()
       : undefined,
   );
 
   // Build right modules (provider usage, tokens, cost, progress)
   const rightModules: Module[] = [
-    ...(statusModules.quota ? [...codexModule, ...kimiModule] : []),
+    ...codexModule,
+    ...kimiModule,
     ...(statusModules.tokens
       ? [{
           text: buildDetailedTokenUsage(
@@ -751,7 +742,7 @@ function buildStatusLayout(
             output,
             cacheRead,
             cacheWrite,
-            cacheHitRate,
+            summary?.cacheHitRate,
             icons,
             outputTps,
           ),
@@ -865,7 +856,8 @@ export function buildStatusLines(
 
 export function shortName(id: string): string {
   if (!id || id === "pi-agent") return "pi-agent";
-  return id.length > 30 ? id.slice(0, 28) + ".." : id;
+  // Keep Pi's truncation resets out of the surrounding Powerline colors.
+  return stripVTControlCharacters(truncateToWidth(id, 30, ".."));
 }
 
 export function shortenPath(p: string): string {

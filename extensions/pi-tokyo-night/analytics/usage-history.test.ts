@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,11 @@ import {
   summarizeUsageHistory,
   type UsageHistory,
 } from "./usage-history";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, createReadStream: vi.fn(fs.createReadStream) };
+});
 
 function localDate(
   year: number,
@@ -173,6 +179,64 @@ describe("summarizeUsageHistory", () => {
       expect(first?.records[0]?.tokens).toBe(15);
       expect(second?.records[0]?.tokens).toBe(15);
       expect(cachedPayload).not.toContain("secret-prompt-body");
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("retries unchanged files after a transient read failure and keeps other sessions usable", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const cachePath = join(sessionsDirectory, "usage-cache.json");
+    try {
+      for (const input of [10, 20]) {
+        await writeFile(join(sessionsDirectory, `${input}.jsonl`), JSON.stringify({
+          type: "message",
+          message: {
+            role: "assistant",
+            timestamp: localDate(2026, 2, 10),
+            provider: "openai",
+            model: "gpt",
+            usage: { input },
+          },
+        }));
+      }
+      vi.mocked(createReadStream).mockImplementationOnce(() => {
+        throw new Error("Temporary read failure");
+      });
+      const first = await readUsageHistory({ sessionsDirectory, cachePath });
+      const second = await readUsageHistory({ sessionsDirectory, cachePath });
+
+      expect(first?.records.map((record) => record.tokens)).toEqual([20]);
+      expect(second?.records.map((record) => record.tokens)).toEqual([10, 20]);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rebuilds version 1 caches that may contain incomplete reads even if metadata matches", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionFile = join(sessionsDirectory, "session.jsonl");
+    const cachePath = join(sessionsDirectory, "usage-cache.json");
+    try {
+      await writeFile(sessionFile, JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          timestamp: localDate(2026, 2, 10),
+          provider: "openai",
+          model: "gpt",
+          usage: { input: 10, output: 5 },
+        },
+      }));
+      const { size, mtimeMs } = await stat(sessionFile);
+      await writeFile(cachePath, JSON.stringify({
+        version: 1,
+        files: { [sessionFile]: { size, mtimeMs, records: [] } },
+      }));
+
+      const history = await readUsageHistory({ sessionsDirectory, cachePath });
+
+      expect(history?.records.map((record) => record.tokens)).toEqual([15]);
     } finally {
       await rm(sessionsDirectory, { recursive: true, force: true });
     }

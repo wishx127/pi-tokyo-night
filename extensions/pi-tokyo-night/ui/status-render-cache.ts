@@ -2,6 +2,7 @@ interface StatusRenderCacheKey {
   width: number;
   theme: object;
   config: object;
+  cwd: string;
   branch: string;
   thinkingLevel: string;
   model: unknown;
@@ -24,6 +25,7 @@ function keysEqual(
   return left.width === right.width &&
     left.theme === right.theme &&
     left.config === right.config &&
+    left.cwd === right.cwd &&
     left.branch === right.branch &&
     left.thinkingLevel === right.thinkingLevel &&
     left.model === right.model &&

@@ -85,6 +85,16 @@ describe("Tokyo Night theme palette", () => {
     );
   });
 
+  it("uses the light working colors when a theme reports light appearance without it in the name", () => {
+    const palette = createTokyoNightPalette(
+      Object.assign(makeTheme("paper"), { appearance: "light" as const }),
+    );
+    const light = createTokyoNightPalette(makeTheme("tokyo-night-light"));
+
+    expect(palette.fg("workingText", "Work")).toBe(light.fg("workingText", "Work"));
+    expect(palette.workingPulse("Working", 0.5)).toBe(light.workingPulse("Working", 0.5));
+  });
+
   it("keeps the original Tokyo Night status chrome palette", () => {
     const palette = createTokyoNightPalette(makeTheme());
 

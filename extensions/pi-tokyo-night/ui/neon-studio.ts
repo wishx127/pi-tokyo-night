@@ -13,6 +13,7 @@ import {
   type UsageHistory,
 } from "../analytics/usage-history";
 import {
+  getTrendMaximum,
   renderDottedTrendChart,
   type TrendSeries,
 } from "../analytics/trend-chart";
@@ -320,10 +321,7 @@ export class NeonStudioComponent implements Component {
     const visibleSeries = series.filter(
       (entry) => !this.dashboardHiddenSeries.has(entry.id),
     );
-    const chartMaximum = Math.max(
-      0,
-      ...series.flatMap((entry) => entry.values),
-    );
+    const chartMaximum = getTrendMaximum(series);
     const yLabelWidth = Math.max(
       this.formatTokens(chartMaximum).length,
       this.formatTokens(chartMaximum / 2).length,
@@ -491,6 +489,7 @@ export class NeonStudioComponent implements Component {
     const middleWidth = visibleWidth(middle);
     const middlePosition = Math.floor((chartWidth - middleWidth) / 2);
     if (
+      days.length > 2 &&
       middlePosition >= startWidth + 3 &&
       middlePosition + middleWidth + 3 <= chartWidth - endWidth
     ) {

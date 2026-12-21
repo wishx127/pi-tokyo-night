@@ -195,6 +195,15 @@ describe("TokyoConfigManager validation", () => {
     expect(SETTINGS.some((setting) => setting.id === "statusModules")).toBe(false);
   });
 
+  it("validates and copies a complete statusModules snapshot passed to set()", () => {
+    const manager = new TokyoConfigManager();
+    const modules = { ...DEFAULT_CONFIG.statusModules, git: false, cost: false };
+    manager.set("statusModules", modules);
+    modules.cost = true;
+    expect(manager.get().statusModules).toEqual({ ...DEFAULT_CONFIG.statusModules, git: false, cost: false });
+    expect(Object.isFrozen(manager.get().statusModules)).toBe(true);
+  });
+
   it("loads file-based status module visibility with true defaults", async () => {
     fs.writeFileSync(
       path.join(tempDir, "settings.json"),

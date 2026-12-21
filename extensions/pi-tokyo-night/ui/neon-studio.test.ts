@@ -829,6 +829,25 @@ describe("NeonStudioComponent", () => {
     expect(output).not.toContain("Other");
   });
 
+  it("renders All when imported timestamps produce a long date range", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        collectedAt: new Date(2026, 2, 10).getTime(),
+        records: [1, 2, 3, 4, 5].map((tokens) => ({
+          timestamp: new Date(1900, 0, 1).getTime(),
+          provider: "openai",
+          model: `model-${tokens}`,
+          tokens,
+        })),
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    studio.handleInput("\x1b[D");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(studio.render(100).join("\n")).toContain("Total tokens  15");
+  });
+
   it("offers All without a Total chart series", async () => {
     const now = new Date(2026, 2, 10, 12);
     const { studio } = makeStudio({
@@ -853,6 +872,22 @@ describe("NeonStudioComponent", () => {
     expect(output).toContain("old-model");
     expect(output).not.toContain("● Total");
     expect(output).not.toContain("○ Total");
+  });
+
+  it("shows each endpoint once for a two-day All range", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        collectedAt: new Date(2026, 2, 10).getTime(),
+        records: [
+          { timestamp: new Date(2026, 2, 9).getTime(), provider: "openai", model: "gpt", tokens: 20 },
+        ],
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    studio.handleInput("\x1b[D");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(studio.render(100).join("\n").match(/Mar \d+/g)).toEqual(["Mar 9", "Mar 10"]);
   });
 
   it("shows a single All Conversations date label when history is only one day", async () => {

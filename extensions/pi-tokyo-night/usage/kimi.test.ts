@@ -74,6 +74,10 @@ describe("parseKimiUsage", () => {
     vi.setSystemTime(NOW);
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("parses the full API response with string-encoded numerics", () => {
     const snap = parseKimiUsage({
       limits: [
@@ -295,11 +299,9 @@ describe("fetchKimiUsage", () => {
 });
 
 describe("resolveKimiApiKey", () => {
-  const originalHome = process.env.HOME;
-
   afterEach(() => {
     vi.restoreAllMocks();
-    process.env.HOME = originalHome;
+    vi.unstubAllEnvs();
   });
 
   it("prefers the ModelRegistry credential over file-based fallbacks", async () => {
@@ -331,7 +333,7 @@ describe("resolveKimiApiKey", () => {
   });
 
   it("skips an expired auth-store token and falls through to the Kimi CLI store", async () => {
-    process.env.HOME = "/fake-home";
+    vi.stubEnv("HOME", "/fake-home");
     mockFs({
       "/fake-agent/auth.json": {
         "kimi-coding": { access: "expired-token", expires: Date.now() - 1_000 },
@@ -348,7 +350,7 @@ describe("resolveKimiApiKey", () => {
   });
 
   it("returns undefined when no credential source yields a usable key", async () => {
-    process.env.HOME = "/fake-home";
+    vi.stubEnv("HOME", "/fake-home");
     mockFs({
       "/fake-agent/auth.json": {
         "kimi-coding": { access: "expired-token", expires: Date.now() - 1_000 },

@@ -72,7 +72,7 @@ type CachedFileState = {
   records: CachedUsageRecord[];
 };
 
-const USAGE_HISTORY_CACHE_VERSION = 1;
+const USAGE_HISTORY_CACHE_VERSION = 2;
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
 
 export function getUsageHistoryCachePath(agentDir = getAgentDir()): string {
@@ -350,8 +350,8 @@ async function readSessionFile(
     }
     if (line.length > 0 && !signal?.aborted) finishLine();
   } catch {
-    // A concurrently deleted or malformed session must not prevent the
-    // remaining local history from rendering.
+    // Do not cache an empty or partial read under an unchanged fingerprint.
+    return false;
   } finally {
     signal?.removeEventListener("abort", abortStream);
     stream?.destroy();
@@ -536,7 +536,8 @@ export async function readUsageHistory(
     dirty = true;
     const parsed: ParsedUsageRecord[] = [];
     const completed = await readSessionFile(filePath, parsed, options.signal);
-    if (!completed || options.signal?.aborted) return null;
+    if (options.signal?.aborted) return null;
+    if (!completed) continue;
 
     try {
       const after = cacheFingerprint(await stat(filePath));

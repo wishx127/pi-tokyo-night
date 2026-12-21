@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Theme, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { buildStatusLine, buildStatusLines, shortenPath } from "./status-bar";
+import { buildStatusLine, buildStatusLines, shortName, shortenPath } from "./status-bar";
 import { getFrameContentWidth } from "./frame-layout";
 import { createKimiUsageStore } from "../usage";
 import type { UsageSnapshot } from "../usage";
@@ -129,6 +129,14 @@ function makeContext(
   } as unknown as ExtensionContext;
 }
 
+describe("shortName", () => {
+  it("keeps plain model labels within 30 columns without splitting a grapheme", () => {
+    expect(shortName("a".repeat(31))).toBe("a".repeat(28) + "..");
+    expect(shortName("a".repeat(27) + "😀xyz")).toBe("a".repeat(27) + "..");
+    expect(shortName("界".repeat(16))).toBe("界".repeat(14) + "..");
+  });
+});
+
 describe("shortenPath", () => {
   it("does not label a long path outside HOME as home", () => {
     vi.stubEnv("HOME", "/home/alice");
@@ -207,8 +215,8 @@ describe("shortenPath", () => {
 describe("buildStatusLine", () => {
   it("keeps status module chrome independent from the active theme", () => {
     const themed = {
-      fg: vi.fn((color: string, text: string) => `\x1b[38;5;1m${text}\x1b[39m`),
-      bg: vi.fn((color: string, text: string) => `\x1b[48;5;2m${text}\x1b[49m`),
+      fg: vi.fn((_color: string, text: string) => `\x1b[38;5;1m${text}\x1b[39m`),
+      bg: vi.fn((_color: string, text: string) => `\x1b[48;5;2m${text}\x1b[49m`),
     } as unknown as Theme;
 
     const line = buildStatusLine(
@@ -850,6 +858,41 @@ describe("buildStatusLine", () => {
     expect(line).toContain("↑210 ↓25 R200 CH50.0%");
   });
 
+  it("uses one snapshot for totals and cache rate without a cacheable leaf", () => {
+    const getEntries = vi.fn(() => [makeAssistant(100, 10, 100)]);
+    const ctx = makeContext([], undefined, {
+      getBranch: () => [],
+      getEntries,
+      getLeafId: () => null,
+    });
+
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+
+    expect(line).toContain("↑100 ↓10 R100 CH50.0%");
+    expect(getEntries).toHaveBeenCalledOnce();
+  });
+
+  it("retries failed session reads without waiting for the leaf to change", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const getEntries = vi.fn(() => [makeAssistant(100, 10, 100)])
+      .mockImplementationOnce(() => { throw new Error("temporary read failure"); });
+    const ctx = makeContext([], undefined, {
+      getBranch: () => [],
+      getEntries,
+      getLeafId: () => "same-leaf",
+    });
+    const render = () => buildStatusLine(500, theme, ctx, "", "high", config);
+
+    try {
+      expect(render()).toContain("0 tokens");
+      expect(render()).toContain("↑100 ↓10 R100 CH50.0%");
+      expect(render()).toContain("$1.25");
+      expect(getEntries).toHaveBeenCalledTimes(2);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("shares one session scan when the Tokens module is hidden", () => {
     const getEntries = vi.fn(() => [makeAssistant(100, 10, 100, 0)]);
     const sessionManager = {
@@ -1130,6 +1173,13 @@ describe("buildStatusLine", () => {
     expect(line).not.toContain("0%/1.0k");
   });
 
+  it("keeps context unknown when the host returns no measurement", () => {
+    const ctx = makeContext([makeAssistant(100, 0)], () => undefined);
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+
+    expect(line).toContain("?/1.0k");
+  });
+
   it("falls back to cumulative usage when the context API is unavailable", () => {
     const ctx = makeContext([makeAssistant(1000, 0)]);
 
@@ -1312,6 +1362,17 @@ describe("buildStatusLine provider quota modules", () => {
         expect(plain).toContain(`wk ${100 - usedPercent}%`);
       }
     }
+  });
+
+  it.each(["openai-codex", "kimi-coding"])("skips %s snapshots when quota is hidden", (provider) => {
+    const store = { getSnapshot: vi.fn(() => quotaSnapshot) };
+    const hidden = {
+      get: () => ({ codexQuota: true, kimiQuota: true, statusModules: { quota: false } }),
+    } as any;
+
+    buildStatusLine(500, theme, ctxWithModel(provider), "", "high", hidden, store, store);
+
+    expect(store.getSnapshot).not.toHaveBeenCalled();
   });
 
   it("renders the Codex limit module from the injected store", () => {

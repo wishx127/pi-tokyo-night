@@ -42,6 +42,15 @@ function finitePositive(value: number | undefined): number {
     : 0;
 }
 
+/** Include hidden series so toggling a line keeps the same scale. */
+export function getTrendMaximum(series: readonly TrendSeries[]): number {
+  let maximum = 0;
+  for (const entry of series) {
+    for (const value of entry.values) maximum = Math.max(maximum, finitePositive(value));
+  }
+  return maximum;
+}
+
 /**
  * Render terminal-native multi-series Braille curves. Each series only draws
  * from its first to last nonzero bucket, leaving leading/trailing inactivity
@@ -59,19 +68,8 @@ export function renderDottedTrendChart(
   const cellHeight = safeDimension(height, 1);
   const dotWidth = cellWidth * 2;
   const dotHeight = cellHeight * 4;
-  const bucketCount = Math.max(0, ...series.map((entry) => entry.values.length));
-  const normalizedSeries = series.map((entry) => ({
-    id: entry.id,
-    hidden: entry.hidden ?? false,
-    values: Array.from(
-      { length: bucketCount },
-      (_, index) => finitePositive(entry.values[index]),
-    ),
-  }));
-  const yMax = Math.max(
-    0,
-    ...normalizedSeries.flatMap((entry) => entry.values),
-  );
+  const bucketCount = series.reduce((max, entry) => Math.max(max, entry.values.length), 0);
+  const yMax = getTrendMaximum(series);
   const yMid = yMax / 2;
   const masks = Array.from(
     { length: cellHeight },
@@ -90,24 +88,24 @@ export function renderDottedTrendChart(
     owners[row]![column] = seriesId;
   };
 
-  for (const entry of normalizedSeries) {
+  for (const entry of series) {
     if (entry.hidden) continue;
-    const firstActiveIndex = entry.values.findIndex((value) => value > 0);
+    const firstActiveIndex = entry.values.findIndex((value) => finitePositive(value) > 0);
+    if (firstActiveIndex === -1) continue;
     let lastActiveIndex = -1;
     for (let index = entry.values.length - 1; index >= 0; index--) {
-      if (entry.values[index]! > 0) {
+      if (finitePositive(entry.values[index]) > 0) {
         lastActiveIndex = index;
         break;
       }
     }
-    if (firstActiveIndex === -1 || yMax === 0) continue;
 
     let previous: { x: number; y: number } | undefined;
     for (let index = firstActiveIndex; index <= lastActiveIndex; index++) {
       const x = bucketCount <= 1
         ? Math.floor((dotWidth - 1) / 2)
         : Math.round((index / (bucketCount - 1)) * (dotWidth - 1));
-      const y = Math.round((1 - entry.values[index]! / yMax) * (dotHeight - 1));
+      const y = Math.round((1 - finitePositive(entry.values[index]) / yMax) * (dotHeight - 1));
 
       if (previous) {
         const steps = Math.max(Math.abs(x - previous.x), Math.abs(y - previous.y), 1);

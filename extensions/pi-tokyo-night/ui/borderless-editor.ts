@@ -63,9 +63,10 @@ export class BorderlessEditor extends CustomEditor {
       this.borderColor = this.emptyBorderColor;
       const config = this.dependencies.config.get();
       if (width < 10 && config.editorFrame) {
+        const innerWidth = getFrameContentWidth(width, true);
         const lines = renderFrameSegment({
           width,
-          lines: this.extractEditorContentLines(super.render(width)),
+          lines: this.extractEditorContentLines(this.renderPiEditor(innerWidth)),
           frameEnabled: true,
           role: getMainSurfaceFrameRole(config.panel),
           palette: this.dependencies.getPalette?.(),
@@ -80,11 +81,22 @@ export class BorderlessEditor extends CustomEditor {
       );
     } catch (error) {
       handleExtensionError(error, "BorderlessEditor render");
-      const lines = super.render(width);
+      const lines = this.renderPiEditor(width);
       return isFullscreenTui(this.tuiRef)
         ? this.fillFullscreenDockRows(this.extractEditorContentLines(lines), width)
         : lines;
     }
+  }
+
+  private renderPiEditor(width: number): string[] {
+    // Pi needs two text columns to wrap a wide grapheme, plus its padding
+    // or a cursor column. Clip only after Pi has computed the wrapped rows.
+    const paddingX = (this as { getPaddingX?: () => number }).getPaddingX?.() ?? 0;
+    const layoutWidth = Math.max(width, 3, 2 * paddingX + 2);
+    const lines = super.render(layoutWidth);
+    return layoutWidth === width
+      ? lines
+      : lines.map((line) => truncateToWidth(line, width, ""));
   }
 
   /**
@@ -151,7 +163,7 @@ export class BorderlessEditor extends CustomEditor {
       getFrameContentWidth(width, frameEnabled),
     );
     const contentWidth = Math.max(1, innerWidth - visibleWidth(promptPrefix));
-    const lines = super.render(contentWidth);
+    const lines = this.renderPiEditor(contentWidth);
     if (lines.length < 2) return lines;
 
     const result: string[] = [];

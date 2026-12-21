@@ -140,7 +140,8 @@ function renderChromeTransition(
 export function createTokyoNightPalette(
   theme: Theme,
 ): TokyoNightThemePalette {
-  const workingColors = theme.name?.includes("light")
+  const lightSurface = (theme as Theme & { appearance?: string }).appearance === "light" || theme.name?.includes("light");
+  const workingColors = lightSurface
     ? WORKING_TEXT_COLORS.light
     : WORKING_TEXT_COLORS.dark;
   const rainTokens = {
@@ -155,7 +156,6 @@ export function createTokyoNightPalette(
   let rainBackground: RgbColor | undefined = theme.name === "tokyo-night-light" ? [225, 226, 231]
     : theme.name === "tokyo-night-dark" ? [26, 27, 38]
       : undefined;
-  const lightSurface = (theme as Theme & { appearance?: string }).appearance === "light" || theme.name?.includes("light");
   const surfaceBackground = (): RgbColor => rainBackground ??= rgbFromAnsi(theme.bg?.("userMessageBg", "") ?? "") ??
     (lightSurface ? [225, 226, 231] : [26, 27, 38]);
   const surfaceRgb = (role: keyof typeof rainTokens, level: number): RgbColor | undefined => {

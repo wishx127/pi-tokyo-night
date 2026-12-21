@@ -600,6 +600,17 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
+  it("preserves existing settings when a panel command runs without session initialization", async () => {
+    const fixture = makeFixture("rpc");
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("rainRows", 4);
+    });
+    await fixture.command.handler("off", fixture.ctx);
+    const saved = vi.mocked(TokyoConfigManager.prototype.write).mock.contexts[0];
+    expect(saved).toBeInstanceOf(TokyoConfigManager);
+    expect((saved as TokyoConfigManager).get()).toMatchObject({ panel: false, rainRows: 4 });
+  });
+
   it("registers rain permanently above the editor and keeps it through selector replacement", async () => {
     const fixture = makeFixture();
     await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
@@ -1774,6 +1785,36 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
+  it("skips Git subprocesses when the branch module is hidden", async () => {
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.setStatusModule("git", false);
+    });
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn() }, theme);
+    status.render(500);
+    expect(fixture.pi.exec).not.toHaveBeenCalled();
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
+  });
+
+  it("updates the path and fallback Git branch immediately when cwd changes", async () => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn() }, theme);
+    status.render(500);
+    await Promise.resolve();
+    expect(status.render(500).join("")).toContain("main");
+    fixture.ctx.cwd = "/workspace/other";
+    fixture.pi.exec.mockResolvedValueOnce({ code: 128, stdout: "", stderr: "not a git repository" });
+    const changed = status.render(500).join("");
+    expect(changed).toContain("other");
+    expect(changed).not.toContain("main");
+    expect(fixture.pi.exec).toHaveBeenCalledTimes(2);
+    expect(fixture.pi.exec.mock.lastCall[2].cwd).toBe(fixture.ctx.cwd);
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
+  });
+
   it("refreshes fullscreen Status and Git data during a full UI Theme preview", async () => {
     const fixture = makeFixture();
     fixture.queryTerminalColorScheme.mockResolvedValue("light");
@@ -2519,6 +2560,56 @@ describe("public layout and lifecycle contract", () => {
     fixture.customComponent.handleInput("\x1b");
     await studio;
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it("only schedules Codex redraws for a visible, running countdown", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+      this.set("codexQuota", true);
+    });
+    const fixture = makeFixture();
+    fixture.ctx.model = { id: "gpt", provider: "openai-codex" };
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const requestRender = vi.fn();
+    fixture.widgets.get("tokyo-status")({ requestRender }, theme);
+    const capture = (window: "primary" | "secondary") =>
+      fixture.emit("after_provider_response", { headers: {
+        [`x-codex-${window}-used-percent`]: "10",
+        [`x-codex-${window}-window-minutes`]: window === "primary" ? "300" : "10080",
+        [`x-codex-${window}-reset-after-seconds`]: "90",
+      } }, fixture.ctx);
+
+    await capture("secondary");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(requestRender).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await capture("primary");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(vi.getTimerCount()).toBe(1);
+    const studio = fixture.command.handler("", fixture.ctx);
+    await Promise.resolve();
+    fixture.customComponent.handleInput("\t");
+    for (let i = 0; i < 4; i++) fixture.customComponent.handleInput("\x1b[B");
+    fixture.customComponent.handleInput("\r");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(vi.getTimerCount()).toBe(0);
+    requestRender.mockClear();
+    await capture("primary");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(requestRender).not.toHaveBeenCalled();
+
+    fixture.customComponent.handleInput("\r");
+    fixture.customComponent.handleInput("\x1b");
+    await studio;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(vi.getTimerCount()).toBe(1);
+    requestRender.mockClear();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(requestRender).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
   });
 
   it("stops Kimi polling when Studio previews Kimi Limit off", async () => {

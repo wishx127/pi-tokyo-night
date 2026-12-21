@@ -80,7 +80,6 @@ type BranchState = {
   pending: boolean;
   requestToken: number;
   requestController: AbortController | undefined;
-  cwd: string | undefined;
 };
 
 type WorkingPhase = "waiting" | "thinking" | "streaming";
@@ -690,8 +689,11 @@ export function registerTokyoNightExtension(
   };
 
   const scheduleCodexRefresh = (session: SessionState): void => {
+    const config = configManager.get();
+    const snapshot = codexUsageStore.getSnapshot();
     const enabled = isCurrent(session) && session.mode === "tui" && session.hasUI &&
-      configManager.get().codexQuota && isCodexModel(activeModel) && codexUsageStore.getSnapshot() !== undefined;
+      config.statusModules.quota && config.codexQuota && isCodexModel(activeModel) &&
+      snapshot?.primary && Date.now() - snapshot.capturedAt < snapshot.primary.resetsInSeconds * 1000;
     if (!enabled) {
       if (session.codexCountdownRefreshTimeout !== undefined) clearTimeout(session.codexCountdownRefreshTimeout);
       session.codexCountdownRefreshTimeout = undefined;
@@ -967,14 +969,16 @@ export function registerTokyoNightExtension(
       let leafId: string | null | undefined;
       try { leafId = session.context.sessionManager.getLeafId(); }
       catch { leafId = undefined; }
-      const codexUsage = codexUsageStore.getSnapshot();
-      expireKimiSnapshot(session);
-      const kimiUsage = session.kimiUsageStore.getSnapshot();
+      const showQuota = config.statusModules.quota;
+      const codexUsage = showQuota && config.codexQuota ? codexUsageStore.getSnapshot() : undefined;
+      if (showQuota && config.kimiQuota) expireKimiSnapshot(session);
+      const kimiUsage = showQuota && config.kimiQuota ? session.kimiUsageStore.getSnapshot() : undefined;
 
       return session.statusRenderCache.render({
         width: outputWidth,
         theme: theme as object,
         config: config as object,
+        cwd: session.context.cwd,
         branch: session.branch.cachedBranch,
         thinkingLevel,
         model: session.context.model,
@@ -983,7 +987,7 @@ export function registerTokyoNightExtension(
         kimiUsage,
         liveUsageRevision: session.liveUsageRevision,
       }, () => {
-        void updateBranch(session);
+        if (config.statusModules.git) void updateBranch(session);
         const lines = buildStatusLines(
           statusWidth,
           theme,
@@ -1237,7 +1241,7 @@ export function registerTokyoNightExtension(
     if (!session || !isCurrent(session) || !configManager.get().codexQuota || !isCodexModel(ctx.model)) return;
     if (codexUsageStore.captureFromHeaders(event.headers)) {
       scheduleCodexRefresh(session);
-      requestStatusRenderFor(session);
+      if (configManager.get().statusModules.quota) requestStatusRenderFor(session);
     }
   });
   pi.on("model_select", async (event, ctx) => {
@@ -1301,7 +1305,7 @@ export function registerTokyoNightExtension(
       identityKey,
       disposed: false,
       footerData: null,
-      branch: { cachedBranch: "", cacheTime: 0, pending: false, requestToken: 0, requestController: undefined, cwd: undefined },
+      branch: { cachedBranch: "", cacheTime: 0, pending: false, requestToken: 0, requestController: undefined },
       resources: { editorFactory: null, editor: null, rainPanel: null, rainManager: null, statusTui: null, renderFullscreenStatus: null, footerOwned: false, footerSubscription: null },
       refreshScheduler: undefined,
       renderRecovery: undefined,
@@ -1386,6 +1390,7 @@ export function registerTokyoNightExtension(
         const savePanel = async () => {
           await sessionRetirement;
           await activeNeonStudio?.controller.pendingClose;
+          if (!activeSession) await configManager.read(errorSink);
           const previousPanel = configManager.get().panel;
           configManager.set("panel", arg === "on");
           const snapshot = configManager.get();
@@ -1618,7 +1623,10 @@ export function registerTokyoNightExtension(
               ) {
                 applyPanelState(studioSession);
               }
-              if (change.kind === "config" && change.key === "codexQuota") {
+              if (
+                (change.kind === "config" && change.key === "codexQuota") ||
+                (change.kind === "status" && change.key === "quota")
+              ) {
                 scheduleCodexRefresh(studioSession);
               }
               if (
@@ -1705,9 +1713,6 @@ export function registerTokyoNightExtension(
       await flushConsoleLogWrites();
     }
   });
-
-  // The compatibility check above is diagnostic only. It never selects a
-  // second UI implementation and cannot affect the 0.79+ public API path.
 }
 
 export default registerTokyoNightExtension;

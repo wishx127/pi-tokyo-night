@@ -33,7 +33,7 @@ export interface TokyoConfig {
   panel: boolean;
   /** Show one continuous frame around the Tokyo Night interface surfaces. */
   editorFrame: boolean;
-  /** Show Codex limit in the status bar (requires Pi transport=sse). */
+  /** Show Codex quota captured from provider response headers. */
   codexQuota: boolean;
   /** Show Kimi Code 5h/weekly quota in the status bar (polls the usages API). */
   kimiQuota: boolean;
@@ -111,7 +111,7 @@ export const SETTINGS: SettingDescriptor[] = [
   {
     id: "codexQuota",
     label: "Codex Limit",
-    description: "Show Codex limit in status bar (requires Pi transport=sse)",
+    description: "Show Codex quota captured from provider response headers",
     kind: "toggle",
   },
   {
@@ -296,15 +296,12 @@ export class TokyoConfigManager {
     return this.config;
   }
 
-  /** Set a config value by key. TypeScript's indexed access types cannot
-   *  narrow `TokyoConfig[keyof TokyoConfig]` for assignment based on
-   *  runtime guards (setting.kind). This method centralizes the necessary
-   *  type escape, keeping external callers type-safe. */
-  set(key: keyof TokyoConfig, value: TokyoConfig[keyof TokyoConfig]): void {
+  /** Replace one setting using the same validation as file-based config. */
+  set<K extends keyof TokyoConfig>(key: K, value: TokyoConfig[K]): void {
     if (!Object.hasOwn(DEFAULT_CONFIG, key)) return;
 
     // Invalid runtime values are reset rather than allowed into the live config.
-    const safeValue = validatedValue(key, value);
+    const safeValue = key === "statusModules" ? readStatusModules(value) : validatedValue(key, value);
     this.config = freezeConfig({
       ...this.config,
       [key]: safeValue,
