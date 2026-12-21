@@ -52,6 +52,8 @@ Enable Provider Limit (`statusModules.quota`) and Codex Limit (`codexQuota`) to 
 
 Kimi Code usage (5-hour rolling window + weekly quota) is shown only when `kimiQuota` is enabled and the active `kimi-coding` model uses Kimi's official `https://api.kimi.com` endpoint.
 
+If a quota window expires, its percentage changes to `?` until the next update from the provider. Other windows keep their own values.
+
 ### Status bar modules
 
 
@@ -78,6 +80,10 @@ Open with `/tokyo-night`. Neon Studio uses Pi's standard custom UI area—not an
 | Status     | Model, Thinking, Path, Git Branch, Provider Limit, Codex Limit, Kimi Limit, Tokens, Cost, Context |
 | Usage      | 3/7/30-day or all-conversation local token trends, Top 5 model series, and filterable legend      |
 | Rain       | Auto / Manual / Static, Rain Rows; Manual also exposes Rain Tick and Max Rain Drops                |
+
+The status bar shows the current session. Each time you return to Usage, Neon Studio checks local sessions for changes. Both views include reported usage from assistant replies, tools, subagents, cache warmups and summaries. Usage adds input, output and cache writes. The status bar lists cache reads separately. Entries without a known model appear under `Others`.
+
+Imported copies and forks share their earlier usage. If an intermediate session is missing, Neon Studio counts shared entries once only when it can identify a single source.
 
 Extension settings are persisted in an extension-owned file:
 

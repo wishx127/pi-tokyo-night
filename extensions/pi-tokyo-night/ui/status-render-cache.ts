@@ -1,3 +1,6 @@
+import { nextQuotaRefreshMs } from "../usage/format";
+import type { UsageSnapshot } from "../usage/types";
+
 interface StatusRenderCacheKey {
   width: number;
   theme: object;
@@ -7,14 +10,15 @@ interface StatusRenderCacheKey {
   thinkingLevel: string;
   model: unknown;
   leafId: string | null | undefined;
-  codexUsage: unknown;
-  kimiUsage: unknown;
+  codexUsage: UsageSnapshot | undefined;
+  kimiUsage: UsageSnapshot | undefined;
   liveUsageRevision?: number;
 }
 
 type StatusRenderCacheEntry = {
   key: StatusRenderCacheKey;
   capturedAt: number;
+  expiresAt: number;
   lines: string[];
 };
 
@@ -51,13 +55,18 @@ export class StatusRenderCache {
       cached &&
       keysEqual(cached.key, key) &&
       now >= cached.capturedAt &&
-      now - cached.capturedAt < this.maxAgeMs
+      now < cached.expiresAt
     ) {
       return cached.lines;
     }
 
     const lines = build();
-    this.entry = { key, capturedAt: now, lines };
+    const expiresAt = now + Math.min(
+      this.maxAgeMs,
+      nextQuotaRefreshMs(key.codexUsage, now),
+      nextQuotaRefreshMs(key.kimiUsage, now),
+    );
+    this.entry = { key, capturedAt: now, expiresAt, lines };
     return lines;
   }
 

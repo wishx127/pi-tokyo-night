@@ -12,6 +12,7 @@ import extension, {
   writePiThemeSetting,
 } from "./extension";
 import * as usageHistory from "./analytics/usage-history";
+import * as errors from "./core/errors";
 import { TokyoConfigManager } from "./core/config";
 import { RainAnimationManager } from "./rain/rain-manager";
 import { createTokyoNightErrorSink, flushErrorLogWrites } from "./core/error-log";
@@ -927,6 +928,60 @@ describe("public layout and lifecycle contract", () => {
 
     expect(statusTui.requestRender).not.toHaveBeenCalled();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it("recovers a failed usage read without input, a new leaf or animation", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+      this.setStatusModule("git", false);
+    });
+    const fixture = makeFixture();
+    const read = vi.fn(() => [{ type: "usage", usage: { input: 81, cost: { total: 0.21 } } }])
+      .mockImplementationOnce(() => { throw new Error("temporary read failure"); });
+    fixture.ctx.sessionManager.getEntries = read;
+    await fixture.emit("session_start", {}, fixture.ctx);
+    let frame = "";
+    const status = fixture.widgets.get("tokyo-status")({
+      requestRender: () => { frame = status.render(200).join("\n"); },
+    }, theme);
+    try {
+      frame = status.render(200).join("\n");
+      expect(frame).toContain("? tokens");
+      expect(frame).toContain("$?");
+      await vi.advanceTimersByTimeAsync(800);
+      expect(frame).toContain("↑81");
+      expect(frame).toContain("$0.21");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
+  it("bounds automatic usage retries and cancels pending work on shutdown", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+      this.setStatusModule("git", false);
+    });
+    const fixture = makeFixture();
+    const read = vi.fn(() => { throw new Error("persistent read failure"); });
+    fixture.ctx.sessionManager.getEntries = read;
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const requestRender = vi.fn(() => { status.render(200); });
+    const status = fixture.widgets.get("tokyo-status")({ requestRender }, theme);
+    status.render(200);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(4);
+    fixture.ctx.sessionManager.getLeafId = () => "new-leaf";
+    status.render(200);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(read).toHaveBeenCalledTimes(6);
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("shows partial token and cost usage while an assistant response streams", async () => {
@@ -2736,7 +2791,81 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
-  it("only schedules Codex redraws for a visible, running countdown", async () => {
+  it("redraws each Codex window without animation and reschedules when fresh headers arrive", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+      this.setStatusModule("git", false);
+      this.set("codexQuota", true);
+    });
+    const fixture = makeFixture();
+    fixture.ctx.model = { id: "gpt", provider: "openai-codex" };
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const requestRender = vi.fn();
+    const status = fixture.widgets.get("tokyo-status")({ requestRender }, theme);
+    const line = () => status.render(500).join("\n");
+    const capture = (primaryReset: string) => fixture.emit("after_provider_response", { headers: {
+      "x-codex-primary-used-percent": "100",
+      "x-codex-primary-window-minutes": "300",
+      "x-codex-primary-reset-after-seconds": primaryReset,
+      "x-codex-secondary-used-percent": "20",
+      "x-codex-secondary-window-minutes": "10080",
+      "x-codex-secondary-reset-after-seconds": "5",
+    } }, fixture.ctx);
+
+    await capture("90");
+    await capture("2");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(line()).toContain("5h 0% (<1m) · wk 80%");
+    requestRender.mockClear();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(requestRender).toHaveBeenCalledOnce();
+    expect(line()).toContain("5h ? · wk 80%");
+    requestRender.mockClear();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(requestRender).toHaveBeenCalledOnce();
+    expect(line()).toContain("5h ? · wk ?");
+    expect(vi.getTimerCount()).toBe(0);
+
+    await capture("2");
+    expect(line()).toContain("5h 0% (<1m) · wk 80%");
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("redraws an expired Kimi window without an extra usage request", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+      this.setStatusModule("git", false);
+      this.set("kimiQuota", true);
+    });
+    const fixture = makeFixture();
+    fixture.ctx.model = {
+      id: "kimi-for-coding", provider: "kimi-coding", baseUrl: "https://api.kimi.com/coding",
+    };
+    fixture.ctx.modelRegistry.getApiKeyForProvider.mockResolvedValue("kimi-key");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        usage: { limit: "100", used: "40", resetTime: new Date(Date.now() + 1500).toISOString() },
+      }),
+    } as Response);
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const requestRender = vi.fn();
+    const status = fixture.widgets.get("tokyo-status")({ requestRender }, theme);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(status.render(500).join("\n")).toContain("wk 60%");
+    requestRender.mockClear();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(requestRender).toHaveBeenCalledOnce();
+    expect(status.render(500).join("\n")).toContain("wk ?");
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("only schedules Codex redraws for a visible countdown or pending reset", async () => {
     vi.useFakeTimers();
     vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
       this.set("panel", false);
@@ -2757,6 +2886,12 @@ describe("public layout and lifecycle contract", () => {
     await capture("secondary");
     await vi.advanceTimersByTimeAsync(200);
     expect(requestRender).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    requestRender.mockClear();
+    await vi.advanceTimersByTimeAsync(89_000);
+    expect(requestRender).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(requestRender).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
 
     await capture("primary");

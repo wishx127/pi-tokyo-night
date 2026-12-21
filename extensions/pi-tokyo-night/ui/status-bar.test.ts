@@ -3,7 +3,7 @@ import * as errors from "../core/errors";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Theme, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { buildStatusLine, buildStatusLines, shortName, shortenPath } from "./status-bar";
+import { buildStatusLine, buildStatusLines, getAssistantProgress, shortName, shortenPath } from "./status-bar";
 import { getFrameContentWidth } from "./frame-layout";
 import { createKimiUsageStore } from "../usage";
 import type { UsageSnapshot } from "../usage";
@@ -135,6 +135,40 @@ describe("shortName", () => {
     expect(shortName("a".repeat(31))).toBe("a".repeat(28) + "..");
     expect(shortName("a".repeat(27) + "😀xyz")).toBe("a".repeat(27) + "..");
     expect(shortName("界".repeat(16))).toBe("界".repeat(14) + "..");
+  });
+
+  it("preserves single emoji and non-emoji joiners", () => {
+    const id = "模型-🚀-क्‍ष";
+    expect(shortName(id)).toBe(id);
+  });
+
+  it("uses compact equivalents for sequences that break the Windows terminal frame", () => {
+    const id = "🇨🇳🇯🇵🏳️‍⚧️❤️1️⃣";
+    expect(shortName(id)).toBe(process.platform === "win32" ? "CNJP⚧❤1" : id);
+  });
+
+  it("measures joined emoji as separate glyphs before truncating the label", () => {
+    expect(shortName("a".repeat(26) + "👩🏿‍💻")).toBe("a".repeat(26) + "👩💻");
+    expect(shortName("a".repeat(27) + "👩🏿‍💻")).toBe("a".repeat(27) + "..");
+  });
+
+  it("keeps the wide parts of mixed-width joins on ConPTY", () => {
+    expect(shortName("🏳️‍🌈".repeat(15))).toBe("🌈".repeat(15));
+    expect(shortName("🚀🏴‍☠️🏃‍♂️‍➡️")).toBe("🚀🏴🏃");
+    expect(shortName("👩🏿‍💻🏳️‍🌈👍🏿".repeat(9))).toBe("👩💻🌈👍".repeat(3) + "👩💻..");
+  });
+
+  it.each([35, 120])("keeps emoji model rows within %i terminal columns", (width) => {
+    const ctx = makeContext([]);
+    const id = "👨‍👩‍👧‍👦👍🏿".repeat(8);
+    ctx.model = { ...ctx.model!, id };
+    const [row] = buildStatusLines(width, theme, ctx, "main", "high", config);
+
+    // xterm Unicode 11 advances for each pictograph and skin tone separately.
+    const terminalRow = row.replaceAll("👨‍👩‍👧‍👦", "👨👩👧👦").replaceAll("👍🏿", "👍██");
+    expect(visibleWidth(terminalRow)).toBeLessThanOrEqual(width);
+    expect(row).toContain("👨👩👧👦👍");
+    expect(ctx.model.id).toBe(id);
   });
 });
 
@@ -885,7 +919,7 @@ describe("buildStatusLine", () => {
     const render = () => buildStatusLine(500, theme, ctx, "", "high", config);
 
     try {
-      expect(render()).toContain("0 tokens");
+      expect(render()).toContain("? tokens");
       expect(render()).toContain("↑100 ↓10 R100 CH50.0%");
       expect(render()).toContain("$1.25");
       expect(getEntries).toHaveBeenCalledTimes(2);
@@ -1063,6 +1097,28 @@ describe("buildStatusLine", () => {
     const line = buildStatusLine(500, theme, ctx, "", "high", config);
     expect(line).toContain("↑150 ↓30 R300 W5 CH50.0%");
     expect(line).toContain("$1.30");
+  });
+
+  it.each([
+    { input: false, output: "err", cacheRead: 2000, cacheWrite: 0 },
+    { input: -5, output: 5, cacheRead: 10, cacheWrite: 0 },
+    { input: 5, output: "bad", cacheRead: 10, cacheWrite: 0 },
+  ])("does not finalize malformed assistant usage %o", (usage) => {
+    const ctx = makeContext([{
+      type: "message", message: { role: "assistant", usage: { ...usage, cost: { total: 5 } } },
+    }]);
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+    expect(getAssistantProgress(ctx).count).toBe(0);
+    expect(line).toContain("Σ 0 tokens");
+    expect(line).not.toContain("CH");
+    expect(line).not.toContain("$5");
+  });
+
+  it("keeps valid token counts without displaying a negative cache hit rate", () => {
+    const ctx = makeContext([makeAssistant(5, 3, -1, 2)]);
+    const line = buildStatusLine(500, theme, ctx, "", "high", config);
+    expect(line).toContain("↑5 ↓3 W2");
+    expect(line).not.toContain("CH");
   });
 
   it("counts arbitrary usage kinds without inventing an assistant cache rate", () => {
@@ -1353,7 +1409,7 @@ describe("buildStatusLine provider quota modules", () => {
           quotaConfig({ codexQuota: true }),
           { getSnapshot: () => ({
             primary: { usedPercent, windowMinutes: 300, resetsInSeconds },
-            secondary: { usedPercent, windowMinutes: 10080, resetsInSeconds: 0 },
+            secondary: { usedPercent, windowMinutes: 10080 },
             capturedAt: Date.now(),
           }) },
         );

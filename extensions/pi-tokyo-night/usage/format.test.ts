@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { formatStatus } from "./format";
+import { formatStatus, nextQuotaRefreshMs } from "./format";
 import type { UsageSnapshot, UsageWindow } from "./types";
 
 const NOW = new Date("2026-07-25T12:00:00Z");
@@ -54,7 +54,9 @@ describe("formatStatus", () => {
     [1800, "(30m)"],
     [3660, "(1h1m)"],
     [3600, "(1h0m)"],
-    [59, "(0m)"],
+    [60, "(1m)"],
+    [59.9, "(<1m)"],
+    [0.1, "(<1m)"],
   ])("formats %i seconds remaining as %s", (resetsInSeconds, countdown) => {
     const line = formatStatus(snap({ resetsInSeconds }));
 
@@ -67,6 +69,26 @@ describe("formatStatus", () => {
     vi.advanceTimersByTime(60_000);
 
     expect(formatStatus(s)).toContain("(29m)");
+  });
+
+  it("replaces each stale percentage only at its own reset deadline", () => {
+    const s = snap(
+      { usedPercent: 100, resetsInSeconds: 2 },
+      { usedPercent: 20, windowMinutes: 10_080, resetsInSeconds: 1 },
+    );
+    vi.advanceTimersByTime(999);
+    expect(formatStatus(s)).toBe("5h 0% (<1m) · wk 80%");
+    vi.advanceTimersByTime(1);
+    expect(formatStatus(s)).toBe("5h 0% (<1m) · wk ?");
+    vi.advanceTimersByTime(1000);
+    expect(formatStatus(s)).toBe("5h ? · wk ?");
+  });
+
+  it("waits for the capture time after a clock rollback before scheduling a minute change", () => {
+    const s = snap({ resetsInSeconds: 1800 });
+    vi.setSystemTime(NOW.getTime() - 10_000);
+    expect(formatStatus(s)).toBe("5h 50% (30m)");
+    expect(nextQuotaRefreshMs(s)).toBeGreaterThan(10_000);
   });
 
   it("renders the secondary window alone when no rolling window exists", () => {

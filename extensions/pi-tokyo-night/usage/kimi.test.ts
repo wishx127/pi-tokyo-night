@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   createKimiUsageStore,
   fetchKimiUsage,
+  formatStatus,
   isKimiModel,
   isKimiUsageOriginAllowed,
   parseKimiUsage,
@@ -153,11 +154,24 @@ describe("parseKimiUsage", () => {
     const snap = parseKimiUsage({
       limits: [
         { window: { duration: "300", timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: "abc", used: "10", resetTime: "2026-07-25T13:00:00Z" } },
-        { window: { duration: "300", timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: "100", used: "10" } },
+        { window: { duration: "300", timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: "100", used: "10", resetTime: "bad" } },
       ],
     });
 
     expect(snap).toBeUndefined();
+  });
+
+  it("retains quota without a reset time and respects sub-second reset deadlines", () => {
+    const snap = parseKimiUsage({
+      limits: [{
+        window: { duration: "300", timeUnit: "TIME_UNIT_MINUTE" },
+        detail: { limit: "100", used: "10" },
+      }],
+      usage: { limit: "100", used: "40", resetTime: "2026-07-25T12:00:00.250Z" },
+    });
+    expect(formatStatus(snap!)).toBe("5h 90% · wk 60%");
+    vi.advanceTimersByTime(250);
+    expect(formatStatus(snap!)).toBe("5h 90% · wk ?");
   });
 
   it("clamps usedPercent to 100 and a past resetTime to 0 seconds", () => {

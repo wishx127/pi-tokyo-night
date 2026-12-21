@@ -106,6 +106,71 @@ describe.skipIf(!EditorProto.handleMouse)("BorderlessEditor mouse input", () => 
   });
 });
 
+describe("BorderlessEditor scroll hints", () => {
+  const text = Array.from({ length: 16 }, (_, row) => "L" + String(row + 1).padStart(2, "0")).join("\n");
+
+  it.each([
+    ["regular", true, 40],
+    ["fullscreen", false, 40],
+    ["regular", true, 8],
+  ] as const)("marks only hidden input in %s (frame=%s, width=%i)", (mode, frame, width) => {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows: 28 } };
+    const { editor } = makeEditor(true, frame, tui);
+    editor.focused = true;
+    editor.setText(text);
+    const render = () => {
+      const lines = editor.render(width);
+      expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+      expect(lines.join("")).toContain(CURSOR_MARKER);
+      return lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    };
+    const last = render();
+    expect(last).toHaveLength(8);
+    expect(last[0]).toContain(width === 8 ? "↑L09" : " ↑ L09");
+    expect(last.join("")).not.toContain("↓");
+
+    for (let i = 0; i < 9; i++) editor.handleInput("\x1b[A");
+    const middle = render();
+    expect(middle[0]).toContain("↑");
+    expect(middle[7]).toContain(width === 8 ? "↓L14" : " ↓ L14");
+
+    for (let i = 0; i < 6; i++) editor.handleInput("\x1b[A");
+    const first = render();
+    expect(first.join("")).not.toContain("↑");
+    expect(first[7]).toContain("↓");
+    expect(first[7]).toContain("L08");
+
+    tui.terminal.rows = 60;
+    const expanded = render();
+    expect(expanded).toHaveLength(16);
+    expect(expanded.join("")).not.toMatch(/[↑↓]/);
+    expect(editor.getText()).toBe(text);
+  });
+
+  it("tracks wrapped rows without adding line breaks to the input", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 8 } };
+    const { editor } = makeEditor(true, true, tui);
+    const input = "中".repeat(24);
+    editor.setText(input);
+    const lines = editor.render(12);
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toContain("↑");
+    expect(editor.render(80).join("")).not.toMatch(/[↑↓]/);
+    expect(editor.getText()).toBe(input);
+  });
+
+  it.skipIf(!EditorProto.handleMouse)("leaves scrolled text click targets in their original columns", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 28 } };
+    const { editor } = makeEditor(true, true, tui);
+    editor.setText(text);
+    const lines = editor.render(40);
+    expect(lines[0]).toContain("↑");
+    expect(editor.handleMouse(mouseEvent(2, 0, 40, lines.length))).toBeUndefined();
+    editor.handleMouse(mouseEvent(5, 0, 40, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 8, col: 1 });
+  });
+});
+
 describe("BorderlessEditor short terminals", () => {
   it.each([
     ["regular", 8, 10],

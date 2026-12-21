@@ -1,5 +1,5 @@
 export type { UsageSnapshot, UsageWindow } from "./types";
-export { formatStatus } from "./format";
+export { formatStatus, nextQuotaRefreshMs } from "./format";
 export {
   createCodexUsageStore,
   isCodexModel,

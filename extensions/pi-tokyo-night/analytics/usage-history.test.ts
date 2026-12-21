@@ -213,7 +213,7 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
-  it.each([1, 2])("rebuilds version %i caches even if metadata matches", async (version) => {
+  it.each([1, 2, 3])("rebuilds version %i caches even if metadata matches", async (version) => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const sessionFile = join(sessionsDirectory, "session.jsonl");
     const cachePath = join(sessionsDirectory, "usage-cache.json");
@@ -299,6 +299,24 @@ describe("summarizeUsageHistory", () => {
       expect(history?.records).toEqual([
         { timestamp: localDate(2026, 2, 10, 8), provider: "openai", model: "gpt", tokens: 15 },
       ]);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("reads late usage fields even when large details contain a nested user message", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    try {
+      const details = { message: { role: "user" }, text: "x".repeat(70 * 1024) };
+      const timestamp = localDate(2026, 2, 10);
+      const entries = [
+        { type: "message", message: { details, role: "toolResult", timestamp, usage: { input: 10 } } },
+        { type: "compaction", details, timestamp, usage: { input: 30 } },
+        { type: "branch_summary", details, timestamp, usage: { input: 40 } },
+      ];
+      await writeFile(join(sessionsDirectory, "details.jsonl"), entries.map(e => JSON.stringify(e)).join("\n"));
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records.map(r => r.tokens)).toEqual([10, 30, 40]);
     } finally {
       await rm(sessionsDirectory, { recursive: true, force: true });
     }
@@ -470,6 +488,21 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
+  it("returns empty history before Pi creates its first sessions directory", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionsDirectory = join(directory, "sessions");
+    try {
+      const now = new Date(2026, 2, 10);
+      await expect(readUsageHistory({ sessionsDirectory, now })).resolves.toEqual({
+        records: [],
+        collectedAt: now.getTime(),
+      });
+      await expect(stat(sessionsDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("reports an unreadable session root instead of presenting empty history", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const sessionsPath = join(directory, "not-a-directory");
@@ -496,10 +529,116 @@ describe("summarizeUsageHistory", () => {
     },
   };
 
-  function session(id: string, parentSession?: string, entry = assistant): string {
+  function session(id: string, parentSession?: string, entry: object = assistant): string {
     return JSON.stringify({ type: "session", version: 3, id, parentSession }) + "\n" +
       JSON.stringify(entry) + "\n";
   }
+
+  it("counts the same Pi usage sources as the status bar once across forks and imports", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const original = join(sessionsDirectory, "main.jsonl");
+    const middle = join(sessionsDirectory, "elsewhere", "fork.jsonl");
+    const entry = { ...assistant, parentId: "eecc1122" };
+    const now = new Date(2026, 2, 10, 15);
+    const options = { sessionsDirectory, now, cachePath: join(sessionsDirectory, "usage-cache.json") };
+    const timestamp = new Date(localDate(2026, 2, 9)).toISOString();
+    const usage = { input: 40, output: 10, cacheRead: 500, cacheWrite: 5, totalTokens: 555 };
+    const other = { input: 2, output: 1 };
+    const rows = [
+      { type: "usage", kind: "subagent", provider: "anthropic", model: "claude", usage },
+      { type: "usage", kind: "cache_warm", provider: "openai", model: "gpt", usage: other },
+      { type: "compaction", summary: "x".repeat(70 * 1024), usage: other },
+      { type: "branch_summary", usage: other },
+      { type: "message", message: {
+        role: "toolResult", content: "x".repeat(70 * 1024), timestamp: localDate(2026, 2, 10),
+        usage: other, details: { usage },
+      } },
+      { type: "message", message: { role: "user", usage } },
+      { type: "custom", usage },
+      { type: "usage", kind: "cache_warm", usage: { input: 0, output: 0, cacheRead: 500 } },
+    ].map((entry, i) => JSON.stringify({ id: String(i), timestamp, ...entry })).join("\n");
+    try {
+      await mkdir(join(sessionsDirectory, "elsewhere"));
+      await writeFile(original, session("main", undefined, entry) + rows);
+      await writeFile(middle, session("fork", original, entry) + rows);
+      const leaf = session("leaf", middle, entry) + rows;
+      await writeFile(join(sessionsDirectory, "a.jsonl"), leaf);
+      const summary = async () => summarizeUsageHistory((await readUsageHistory(options))!, 3, now);
+      const first = await summary();
+      expect(first.totalTokens).toBe(84);
+      expect(first.daily.map((day) => day.tokens)).toEqual([0, 64, 20]);
+      expect(first.models).toEqual([
+        { model: "claude", provider: "anthropic", tokens: 55, dailyTokens: [0, 55, 0] },
+        { model: "gpt", provider: "openai", tokens: 20, dailyTokens: [0, 3, 17] },
+        { model: "Others", provider: "", tokens: 9, dailyTokens: [0, 6, 3] },
+      ]);
+      vi.mocked(createReadStream).mockClear();
+      expect(await summary()).toEqual(first);
+      await rm(middle);
+      expect(await summary()).toEqual(first);
+      expect(createReadStream).not.toHaveBeenCalled();
+      await writeFile(join(sessionsDirectory, "copy.jsonl"), leaf);
+      expect(await summary()).toEqual(first);
+      expect(summarizeUsageHistory((await readUsageHistory({ sessionsDirectory }))!, 3, now)).toEqual(first);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([undefined, "resp-abc"])("recognizes copied replies after deleting the middle fork (response %s)", async (responseId) => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const options = { sessionsDirectory, cachePath: join(sessionsDirectory, "cache.json") };
+    const original = join(sessionsDirectory, "z.jsonl");
+    const middle = join(sessionsDirectory, "b.jsonl");
+    const entry = { ...assistant, parentId: "eecc1122", message: { ...assistant.message, responseId } };
+    try {
+      await writeFile(original, session("original", undefined, entry));
+      await writeFile(middle, session("middle", original, entry));
+      await writeFile(join(sessionsDirectory, "a.jsonl"), session("leaf", middle, {
+        ...entry, parentId: responseId ? "11223344" : entry.parentId,
+      }));
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+      await rm(middle);
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+      expect((await readUsageHistory({ sessionsDirectory }))?.records).toHaveLength(1);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("retains unrelated and uncertain matches even if another fork has a missing parent", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const missing = join(sessionsDirectory, "missing.jsonl");
+    const entry = { ...assistant, parentId: "11223344", message: { ...assistant.message, responseId: "resp-a" } };
+    try {
+      await writeFile(join(sessionsDirectory, "one.jsonl"), session("one", undefined, entry));
+      await writeFile(join(sessionsDirectory, "two.jsonl"), session("two", undefined, entry));
+      await writeFile(join(sessionsDirectory, "orphan.jsonl"), session("orphan", missing, {
+        ...entry, message: { ...entry.message, responseId: "resp-b" },
+      }));
+      await writeFile(join(sessionsDirectory, "unconfirmed.jsonl"), session("uncertain", "gone.jsonl", assistant));
+      await writeFile(join(sessionsDirectory, "ambiguous.jsonl"), session("ambiguous", "lost.jsonl", entry));
+      expect((await readUsageHistory({ sessionsDirectory }))?.records).toHaveLength(5);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reconnect a missing parent when replies point to conflicting sources", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const a = { ...assistant, parentId: "11111111" };
+    const b = { ...a, id: "bbccddee" };
+    const extra = JSON.stringify({ type: "usage", id: "aa22", timestamp: a.timestamp, usage: { input: 5 } });
+    try {
+      await writeFile(join(sessionsDirectory, "a.jsonl"), session("a", undefined, a) + extra);
+      await writeFile(join(sessionsDirectory, "b.jsonl"), session("b", undefined, b));
+      await writeFile(join(sessionsDirectory, "leaf.jsonl"), session("leaf", "gone.jsonl", a) + JSON.stringify(b) + "\n" + extra);
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records).toHaveLength(6);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
 
   it("keeps identical entry IDs and usage in unrelated sessions and imports without a session ID", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
@@ -599,7 +738,9 @@ describe("summarizeUsageHistory", () => {
       await writeFile(original, session("original"));
       const variants = [
         { timestamp: localDate(2026, 2, 10, 9) },
+        { responseId: "different-response" },
         { model: "other" },
+        { usage: { input: 10, output: 5, cacheWrite: 2, cacheRead: 9 } },
         { usage: { input: 12, output: 5, cacheWrite: 2 } },
         { usage: { input: 7, output: 8, cacheWrite: 2 } },
       ];

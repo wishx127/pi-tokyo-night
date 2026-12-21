@@ -22,6 +22,7 @@ import {
   type TokyoConfigManager,
 } from "../core/config";
 import { handleExtensionError } from "../core/errors";
+import { isUsageCount, sessionUsage, usageSource } from "../analytics/session-usage";
 import { resolveIcons, type StatusIcons } from "./icons";
 import {
   createTokyoNightPalette,
@@ -199,40 +200,14 @@ function cacheUsage(value: unknown): CacheUsage | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const usage = value as Partial<CacheUsage>;
   if (
-    typeof usage.input !== "number" || !Number.isFinite(usage.input) ||
-    typeof usage.cacheRead !== "number" || !Number.isFinite(usage.cacheRead) ||
-    typeof usage.cacheWrite !== "number" || !Number.isFinite(usage.cacheWrite)
+    !isUsageCount(usage.input) ||
+    !isUsageCount(usage.cacheRead) ||
+    !isUsageCount(usage.cacheWrite)
   ) return undefined;
   return {
     input: usage.input,
     cacheRead: usage.cacheRead,
     cacheWrite: usage.cacheWrite,
-  };
-}
-
-function sessionUsage(value: unknown): SessionStats | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const usage = value as {
-    input?: unknown;
-    output?: unknown;
-    cacheRead?: unknown;
-    cacheWrite?: unknown;
-    cost?: { total?: unknown };
-  };
-  if (
-    typeof usage.input !== "number" || !Number.isFinite(usage.input) ||
-    typeof usage.output !== "number" || !Number.isFinite(usage.output)
-  ) return undefined;
-  const optionalCount = (candidate: unknown): number =>
-    typeof candidate === "number" && Number.isFinite(candidate)
-      ? candidate
-      : 0;
-  return {
-    input: usage.input,
-    output: usage.output,
-    cacheRead: optionalCount(usage.cacheRead),
-    cacheWrite: optionalCount(usage.cacheWrite),
-    cost: optionalCount(usage.cost?.total),
   };
 }
 
@@ -265,32 +240,21 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     }
     const entries = manager.getEntries();
     for (const candidate of entries) {
-      if (typeof candidate !== "object" || candidate === null) continue;
-      const entry = candidate as {
-        type?: unknown;
-        message?: { role?: unknown; usage?: unknown; responseId?: string; timestamp?: number };
-        usage?: unknown;
-      };
-      const isAssistant =
-        entry.type === "message" && entry.message?.role === "assistant";
-      const rawUsage = entry.type === "message" &&
-          (isAssistant || entry.message?.role === "toolResult")
-        ? entry.message?.usage
-        : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary")
-          ? entry.usage
-          : undefined;
-      if (rawUsage === undefined) continue;
+      const source = usageSource(candidate);
+      const rawUsage = source?.usage;
+      if (!source || rawUsage === undefined) continue;
+      const isAssistant = source !== candidate && source.role === "assistant";
 
       const totalsUsage = sessionUsage(rawUsage);
       if (totalsUsage) {
         addUsage(stats, totalsUsage);
         if (isAssistant) {
           assistant.count++;
-          assistant.responseId = entry.message?.responseId;
-          assistant.timestamp = entry.message?.timestamp;
+          assistant.responseId = typeof source.responseId === "string" ? source.responseId : undefined;
+          assistant.timestamp = typeof source.timestamp === "number" ? source.timestamp : undefined;
         }
       }
-      const nativeCacheUsage = cacheUsage(rawUsage);
+      const nativeCacheUsage = totalsUsage && cacheUsage(rawUsage);
       if (isAssistant) {
         latestAssistantCacheValid = nativeCacheUsage !== undefined;
         if (!nativeCacheUsage) {
@@ -432,6 +396,7 @@ const buildSection = (
 
 type StatusLayout = {
   oneLine: string;
+  usageIncomplete: boolean;
   modules: Module[];
   icons: StatusIcons;
   palette: TokyoNightThemePalette;
@@ -741,7 +706,7 @@ function buildStatusLayout(
     ...kimiModule,
     ...(statusModules.tokens
       ? [{
-          text: buildDetailedTokenUsage(
+          text: summary?.incomplete ? `${icons.tokens} ? tokens` : buildDetailedTokenUsage(
             input,
             output,
             cacheRead,
@@ -756,7 +721,7 @@ function buildStatusLayout(
       : []),
     ...(statusModules.cost
       ? [{
-          text: `$${fmtCost(cost)}`,
+          text: summary?.incomplete ? "$?" : `$${fmtCost(cost)}`,
           bg: "cost" as const,
           fg: "statusCost" as const,
         }]
@@ -775,6 +740,7 @@ function buildStatusLayout(
   const rightSection = buildSection(rightModules, icons, palette);
 
   return {
+    usageIncomplete: Boolean(summary?.incomplete),
     oneLine: buildWideStatusLine(
       width,
       leftModules,
@@ -829,6 +795,7 @@ export function buildStatusLines(
   kimiUsageStore?: Pick<KimiUsageStore, "getSnapshot">,
   liveUsage?: LiveSessionUsage,
   outputTps?: number,
+  onUsageRead?: (incomplete: boolean) => void,
 ): string[] {
   if (!Number.isFinite(width) || width <= 0) return [];
 
@@ -846,6 +813,7 @@ export function buildStatusLines(
     outputTps,
   );
 
+  onUsageRead?.(layout.usageIncomplete);
   if (visibleWidth(layout.oneLine) <= renderWidth) {
     return [layout.oneLine];
   }
@@ -860,6 +828,28 @@ export function buildStatusLines(
 
 export function shortName(id: string): string {
   if (!id || id === "pi-agent") return "pi-agent";
+  // ConPTY counts the two regional indicators separately and can shift the
+  // next row after a keycap or a variation selector. Only adapt the label.
+  if (process.platform === "win32" && /[\ufe0f\u20e3\p{Regional_Indicator}]/u.test(id)) {
+    id = id
+      .replace(/\p{Regional_Indicator}{2}/gu, flag =>
+        Array.from(flag, c => String.fromCharCode(65 + c.codePointAt(0)! - 0x1f1e6)).join(""))
+      .replace(/([0-9#*])\ufe0f?\u20e3/gu, "$1")
+      .replace(/🏳\ufe0f?\u200d⚧\ufe0f?/gu, "⚧")
+      .replace(/❤\ufe0f/gu, "❤");
+  }
+  // xterm Unicode 11 advances for each skin tone and joined pictograph.
+  // Only split joins whose individual glyphs need more cells than Pi reserves.
+  if (/[\u200d\p{Emoji_Modifier}]/u.test(id)) {
+    id = id
+      .replace(/(\p{Emoji_Modifier_Base})\ufe0f?\p{Emoji_Modifier}/gu, "$1")
+      .replace(/\p{Extended_Pictographic}\ufe0f?(?:\u200d\p{Extended_Pictographic}\ufe0f?)+/gu, (joined) => {
+        const glyphs = joined.replace(/[\u200d\ufe0f]/g, "");
+        if (visibleWidth(glyphs) <= visibleWidth(joined)) return joined;
+        // ConPTY and xterm disagree on narrow components such as the white flag.
+        return glyphs.match(/\p{Emoji_Presentation}/gu)?.join("") ?? glyphs;
+      });
+  }
   // Keep Pi's truncation resets out of the surrounding Powerline colors.
   return stripVTControlCharacters(truncateToWidth(id, 30, ".."));
 }

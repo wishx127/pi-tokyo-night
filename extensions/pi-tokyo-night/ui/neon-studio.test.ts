@@ -465,6 +465,52 @@ describe("NeonStudioComponent", () => {
     expect(lines.every((line) => visibleWidth(line) <= 80)).toBe(true);
   });
 
+  it("keeps settings values and the Escape action visible on narrow screens", () => {
+    const { studio, config } = makeStudio({ initialThemeChoice: "light" });
+    expect(studio.render(24).join("\n")).toContain("Theme: Light");
+    expect(studio.render(80).join("\n")).toContain("Theme: Tokyo Night Light");
+    expect(studio.render(40).join("\n")).toMatch(/Enter.*change[\s\S]*Tab.*Esc save/);
+    vi.spyOn(config, "blockedFile", "get").mockReturnValue("pi-tokyo-night.json");
+    for (const width of [24, 40]) {
+      const output = studio.render(width).join("\n");
+      expect(output).toContain("Session only");
+      expect(output).toContain("Esc exit");
+      expect(output).toContain("Tab");
+      expect(output).not.toContain("Esc save");
+    }
+  });
+
+  it("shows the active Usage range and compact controls on narrow screens", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        records: [{ timestamp: Date.now(), provider: "openai", model: "gpt", tokens: 60 }],
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    await Promise.resolve();
+    for (const label of ["[3d]", "[7d]", "[30d]", "[All]"]) {
+      expect(studio.render(24).join("\n")).toContain(label);
+      studio.handleInput("\x1b[C");
+    }
+    expect(studio.render(24).join("\n")).toContain("cache write");
+    const output = studio.render(40).join("\n");
+    expect(output).toContain("input + output + cache write");
+    expect(output).toMatch(/Enter.*toggle[\s\S]*range.*Tab.*Esc exit/);
+  });
+
+  it("labels unattributed usage without an empty provider prefix", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        records: [{ timestamp: Date.now(), provider: "", model: "Others", tokens: 60 }],
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    await Promise.resolve();
+    expect(studio.render(80).join("\n")).toContain("● Others 60");
+  });
+
   it("uses Usage for historical trends and switches between natural-day ranges", async () => {
     const now = Date.now();
     const loadUsageHistory = vi.fn(async (): Promise<UsageHistory> => ({
@@ -531,11 +577,68 @@ describe("NeonStudioComponent", () => {
     activeTheme = { fg: (_role: string, text: string) => text.toUpperCase() } as Theme;
     expect(studio.render(100).join("\n")).toContain("TOTAL TOKENS  150");
     activeTheme = theme;
+    expect(loadUsageHistory).toHaveBeenCalledOnce();
     for (let index = 0; index < 4; index++) studio.handleInput("\t");
     expect(studio.render(100)).toEqual(initial);
-    expect(loadUsageHistory).toHaveBeenCalledOnce();
+    expect(loadUsageHistory).toHaveBeenCalledTimes(2);
     expect(observed.reads).toBe(0);
     studio.dispose();
+  });
+
+  it("refreshes on re-entry, keeps the chart visible and ignores a superseded scan", async () => {
+    const history = (tokens: number) => ({
+      records: [{ timestamp: Date.now(), provider: "openai", model: "gpt", tokens }],
+    });
+    let late!: (value: UsageHistory) => void;
+    const load = vi.fn<(signal: AbortSignal) => Promise<UsageHistory>>()
+      .mockResolvedValueOnce(history(10))
+      .mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }))
+      .mockResolvedValueOnce(history(30))
+      .mockRejectedValueOnce(new Error("Read failed"))
+      .mockResolvedValueOnce(history(40));
+    const { studio } = makeStudio({ loadUsageHistory: load });
+    const revisit = () => {
+      for (let i = 0; i < 4; i++) studio.handleInput("\t");
+    };
+    const output = () => studio.render(80).join("\n");
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    await Promise.resolve();
+    studio.handleInput("\x1b[C");
+    revisit();
+    expect(output()).toContain("Total tokens  10");
+    expect(load).toHaveBeenCalledTimes(2);
+    revisit();
+    expect(load.mock.calls[1][0].aborted).toBe(true);
+    await Promise.resolve();
+    late(history(20));
+    await Promise.resolve();
+    expect(output()).toContain("Total tokens  30");
+    expect(output()).toContain("[7 Days]");
+    revisit();
+    await vi.waitFor(() => expect(output()).toContain("Could not read historical usage"));
+    revisit();
+    await Promise.resolve();
+    expect(output()).toContain("Total tokens  40");
+  });
+
+  it("moves from the visible legend selection when a refresh removes models", async () => {
+    const records = [5, 4, 3, 2, 1].map((tokens) => ({
+      timestamp: Date.now(), provider: "openai", model: "model-" + tokens, tokens,
+    }));
+    const { studio } = makeStudio({
+      loadUsageHistory: vi.fn().mockResolvedValueOnce({ records }).mockResolvedValueOnce({ records: records.slice(0, 2) }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    await Promise.resolve();
+    studio.handleInput("\x1b[A");
+    expect(studio.render(80).join("\n")).toContain("▸ ● openai/model-1");
+    for (let i = 0; i < 4; i++) studio.handleInput("\t");
+    await Promise.resolve();
+    expect(studio.render(80).join("\n")).toContain("▸ ● openai/model-4");
+    studio.handleInput("\x1b[B");
+    expect(studio.render(80).join("\n")).toContain("▸ ● openai/model-5");
   });
 
   it("recomputes history when switching ranges and keeps only the latest summary", async () => {
@@ -891,6 +994,66 @@ describe("NeonStudioComponent", () => {
     expect(output).not.toContain("○ Total");
   });
 
+  it("aligns the second day of a four-day range with its plotted point across New Year", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        collectedAt: new Date(2026, 0, 2).getTime(),
+        records: [{ timestamp: new Date(2025, 11, 30).getTime(), provider: "openai", model: "gpt", tokens: 20 }],
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    studio.handleInput("\x1b[D");
+    await Promise.resolve();
+    const lines = studio.render(100).map(stripAnsi);
+    const baseline = lines.find((line) => line.includes("└"))!;
+    const ticks = lines.find((line) => line.includes("Dec 31"))!;
+    const width = baseline.match(/─+/)![0].length;
+    const dayColumn = baseline.indexOf("└") + 1 + Math.floor(Math.round((2 * width - 1) / 3) / 2);
+    expect(ticks.indexOf("Dec 31") + Math.floor("Dec 31, 2025".length / 2)).toBe(dayColumn);
+    expect(ticks).toMatch(/Dec 30, 2025 +Dec 31, 2025 +Jan 2, 2026/);
+    expect(studio.render(40).join("\n")).toMatch(/Dec 30, 2025 +Jan 2, 2026/);
+    expect(studio.render(24).join("\n")).toMatch(/12\/30\/25 +1\/2\/26/);
+  });
+
+  it("keeps both date endpoints and distinct models in a narrow framed All view", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        collectedAt: new Date(2026, 11, 22).getTime(),
+        records: ["gpt-5.4", "gpt-5.5"].map((model) => ({
+          timestamp: new Date(2025, 11, 23).getTime(), provider: "openai-codex", model, tokens: 1_500_000,
+        })),
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    studio.handleInput("\x1b[D");
+    await Promise.resolve();
+    const lines = studio.render(24);
+    expect(lines.every((line) => visibleWidth(line) <= 24)).toBe(true);
+    const output = lines.join("\n");
+    expect.soft(output).toMatch(/12\/23\/25 +12\/22\/26/);
+    expect.soft(output).toContain("gpt-5.4 1.5M 50%");
+    expect.soft(output).toContain("gpt-5.5 1.5M 50%");
+    expect(studio.render(80).join("\n")).toContain("openai-codex/gpt-5.4");
+  });
+
+  it("keeps providers distinguishable when they share a model on a narrow screen", async () => {
+    const { studio } = makeStudio({
+      loadUsageHistory: async () => ({
+        records: ["openai", "azure"].map((provider) => ({
+          timestamp: Date.now(), provider, model: "gpt-5.4", tokens: 1_500_000,
+        })),
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    await Promise.resolve();
+    const output = studio.render(24).join("\n");
+    expect(output).toContain("● openai");
+    expect(output).toContain("● azure");
+  });
+
   it("shows each endpoint once for a two-day All range", async () => {
     const { studio } = makeStudio({
       loadUsageHistory: async () => ({
@@ -975,6 +1138,8 @@ describe("NeonStudioComponent", () => {
     });
 
     expect(studio.render(80).join("\n")).toContain("No usage data for this period");
+    expect(studio.render(24).join("\n")).toContain("No usage this period");
+    expect(studio.render(24).join("\n")).toContain("Esc exit");
   });
 
   it("keeps the loaded Usage chart within the terminal width", async () => {

@@ -54,6 +54,7 @@ const DASHBOARD_RANGES: readonly DashboardRange[] = [3, 7, 30, "all"];
 const DASHBOARD_MODEL_LIMIT = 5;
 const DASHBOARD_EXIT_HINT = " Tab section  Esc exit";
 const DASHBOARD_RANGE_EXIT_HINT = " ←/→ range  Tab section  Esc exit";
+
 const MODEL_COLOR_ROLES = [
   "thinkingLow",
   "syntaxFunction",
@@ -72,6 +73,7 @@ type DashboardState =
 
 type DashboardSeries = TrendSeries & {
   label: string;
+  compactLabel: string;
   total: number;
   color: DashboardSeriesColor;
 };
@@ -85,6 +87,10 @@ const SECTIONS: ReadonlyArray<{
   { id: "usage", label: "Usage" },
   { id: "rain", label: "Rain" },
 ];
+
+function fitLabel(width: number, ...labels: string[]): string {
+  return labels.find((label) => visibleWidth(label) <= width) ?? labels[labels.length - 1]!;
+}
 
 /** Non-overlay settings surface hosted in Pi's standard custom UI slot. */
 export class NeonStudioComponent implements Component {
@@ -121,7 +127,7 @@ export class NeonStudioComponent implements Component {
         this.cancelDashboardLoad();
       }
       if (nextSection === "usage") {
-        this.ensureDashboardLoaded();
+        this.refreshDashboard();
       }
       this.tui.requestRender();
       return;
@@ -142,18 +148,19 @@ export class NeonStudioComponent implements Component {
 
       const summary = this.getDashboardSummary();
       const series = summary ? this.getDashboardSeries(summary) : [];
+      const selectedIndex = Math.min(this.dashboardLegendIndex, series.length - 1);
       if (matchesKey(data, "up") || matchesKey(data, "down")) {
         if (series.length > 0) {
           const direction = matchesKey(data, "up") ? -1 : 1;
           this.dashboardLegendIndex = (
-            this.dashboardLegendIndex + direction + series.length
+            selectedIndex + direction + series.length
           ) % series.length;
           this.tui.requestRender();
         }
         return;
       }
       if (matchesKey(data, "enter") || matchesKey(data, "space")) {
-        const selected = series[Math.min(this.dashboardLegendIndex, series.length - 1)];
+        const selected = series[selectedIndex];
         if (selected) {
           if (this.dashboardHiddenSeries.has(selected.id)) {
             this.dashboardHiddenSeries.delete(selected.id);
@@ -217,12 +224,12 @@ export class NeonStudioComponent implements Component {
     const fullTabs = SECTIONS.map((section, index) =>
       index === this.sectionIndex ? `[${section.label}]` : section.label
     ).join("  ");
-    const tabs = visibleWidth(fullTabs) <= contentWidth
+    const tabs = visibleWidth(fullTabs) + 1 <= contentWidth
       ? fullTabs
       : `[${activeSection.label}]`;
     const content = activeSection.id === "usage"
       ? this.getDashboardLines(renderTheme, contentWidth, tabs)
-      : this.getSettingsLines(renderTheme, activeSection.id, tabs);
+      : this.getSettingsLines(renderTheme, activeSection.id, tabs, contentWidth);
 
     return this.withFullscreenStatus(renderFrameSegment({
       width: outputWidth,
@@ -245,27 +252,37 @@ export class NeonStudioComponent implements Component {
     renderTheme: Theme,
     section: NeonStudioSection,
     tabs: string,
+    contentWidth: number,
   ): string[] {
     const rows = this.getRows(section);
+    const sessionOnly = this.controller.config.blockedFile;
+    const hint = sessionOnly
+      ? " Session only  Esc exit  ↑/↓ navigate  Tab section  Enter/←/→ change"
+      : " ↑/↓ navigate  Tab section  Enter/←/→ change  Esc save";
+    const compact = visibleWidth(hint) > contentWidth;
+    const sessionHint = " Session only  Tab section  Esc exit";
+    const tabInHeader = sessionOnly && visibleWidth(sessionHint) > contentWidth;
+    const exit = !sessionOnly
+      ? " Tab section  Esc save"
+      : tabInHeader ? " Session only Esc exit" : sessionHint;
     return [
       renderTheme.fg("accent", " Neon Studio"),
-      renderTheme.fg("muted", ` ${tabs}`),
+      renderTheme.fg("muted", tabInHeader ? ` ${tabs}  Tab →` : ` ${tabs}`),
       "",
       ...rows.map((row, index) => {
         const cursor = index === this.selectedIndex ? "❯" : " ";
-        const label = `${cursor} ${row.label}:`;
-        return index === this.selectedIndex
-          ? renderTheme.fg("accent", `${label} ${row.value}`)
-          : `${label} ${row.value}`;
+        const label = `${cursor} ${row.label}: `;
+        const value = visibleWidth(label + row.value) > contentWidth
+          ? row.value.replace(/^Tokyo Night /, "")
+          : row.value;
+        const text = label + value;
+        return index === this.selectedIndex ? renderTheme.fg("accent", text) : text;
       }),
       renderTheme.fg("dim", ` ${rows[this.selectedIndex]?.description ?? ""}`),
-      "",
-      renderTheme.fg(
-        "dim",
-        this.controller.config.blockedFile
-          ? " Session only  Esc exit  ↑/↓ navigate  Tab section  Enter/←/→ change"
-          : " ↑/↓ navigate  Tab section  Enter/←/→ change  Esc save",
-      ),
+      compact ? renderTheme.fg("dim", fitLabel(
+        contentWidth, " ↑/↓ move  Enter/←/→ change", " ↑/↓ move  ←/→ change",
+      )) : "",
+      renderTheme.fg("dim", compact ? exit : hint),
     ];
   }
 
@@ -275,11 +292,14 @@ export class NeonStudioComponent implements Component {
     tabs: string,
   ): string[] {
     const range = DASHBOARD_RANGES[this.dashboardRangeIndex]!;
-    const rangeLabel = (value: DashboardRange): string =>
-      value === "all" ? "All" : `${value} Days`;
-    const rangeTabs = DASHBOARD_RANGES.map((days) =>
-      days === range ? `[${rangeLabel(days)}]` : rangeLabel(days)
-    ).join("  ");
+    const ranges = (suffix: string) => DASHBOARD_RANGES.map((days) => {
+      const label = days === "all" ? "All" : days + suffix;
+      return days === range ? `[${label}]` : label;
+    }).join("  ");
+    const rangeTabs = fitLabel(
+      contentWidth - 1, ranges(" Days"), ranges("d"), range === "all" ? "[All]" : `[${range}d]`,
+    );
+    const rangeHint = fitLabel(contentWidth, DASHBOARD_RANGE_EXIT_HINT, " ←→ range Tab Esc exit");
     const header = [
       renderTheme.fg("accent", " Neon Studio"),
       renderTheme.fg("muted", ` ${tabs}`),
@@ -291,7 +311,7 @@ export class NeonStudioComponent implements Component {
     if (this.dashboardState.kind === "idle" || this.dashboardState.kind === "loading") {
       return [
         ...header,
-        renderTheme.fg("dim", " Loading historical usage…"),
+        renderTheme.fg("dim", fitLabel(contentWidth, " Loading historical usage…", " Loading usage…")),
         "",
         renderTheme.fg("dim", DASHBOARD_EXIT_HINT),
       ];
@@ -309,9 +329,9 @@ export class NeonStudioComponent implements Component {
     if (!summary || summary.totalTokens <= 0) {
       return [
         ...header,
-        renderTheme.fg("dim", " No usage data for this period"),
+        renderTheme.fg("dim", fitLabel(contentWidth, " No usage data for this period", " No usage this period")),
         "",
-        renderTheme.fg("dim", DASHBOARD_RANGE_EXIT_HINT),
+        renderTheme.fg("dim", rangeHint),
       ];
     }
 
@@ -370,11 +390,15 @@ export class NeonStudioComponent implements Component {
       summary.daily,
     );
     if (dateTicks) chartFooter.push(renderTheme.fg("dim", dateTicks));
+    const hint = " ↑/↓ select  Enter/Space toggle  ←/→ range  Tab section  Esc exit";
+    const compact = visibleWidth(hint) > contentWidth;
 
     return [
       ...header,
       renderTheme.fg("accent", ` Total tokens  ${this.formatTokens(summary.totalTokens)}`),
-      renderTheme.fg("dim", " Calculation: input + output + cache write"),
+      renderTheme.fg("dim", fitLabel(
+        contentWidth, " Calculation: input + output + cache write", " input + output + cache write", " in+out+cache write",
+      )),
       "",
       ...chartLines,
       ...chartFooter,
@@ -390,11 +414,10 @@ export class NeonStudioComponent implements Component {
         legendIndex,
         summary.totalTokens,
       ),
-      "",
-      renderTheme.fg(
-        "dim",
-        " ↑/↓ select  Enter/Space toggle  ←/→ range  Tab section  Esc exit",
-      ),
+      compact ? renderTheme.fg("dim", fitLabel(
+        contentWidth, " ↑/↓ select  Enter/Space toggle", " ↑↓ pick  Enter toggle",
+      )) : "",
+      renderTheme.fg("dim", compact ? rangeHint : hint),
     ];
   }
 
@@ -420,7 +443,9 @@ export class NeonStudioComponent implements Component {
     const topModels = summary.models.slice(0, DASHBOARD_MODEL_LIMIT);
     const modelSeries = topModels.map((model, index): DashboardSeries => ({
       id: `model:${model.provider}\u0000${model.model}`,
-      label: `${model.provider}/${model.model}`,
+      label: model.provider ? `${model.provider}/${model.model}` : model.model,
+      compactLabel: model.provider && topModels.some((other) => other !== model && other.model === model.model)
+        ? model.provider : model.model,
       total: model.tokens,
       values: model.dailyTokens,
       color: MODEL_COLOR_ROLES[index]!,
@@ -446,7 +471,7 @@ export class NeonStudioComponent implements Component {
       const share = `${Math.round((entry.total / totalTokens) * 100)}%`;
       const value = ` ${this.formatTokens(entry.total)} ${share}`;
       const labelWidth = Math.max(1, contentWidth - visibleWidth(value) - 4);
-      const label = truncateToWidth(entry.label, labelWidth);
+      const label = truncateToWidth(fitLabel(labelWidth, entry.label, entry.compactLabel), labelWidth);
       const text = hidden
         ? renderTheme.fg("dim", label)
         : renderTheme.fg("muted", label);
@@ -477,19 +502,32 @@ export class NeonStudioComponent implements Component {
       return truncateToWidth(line, Math.max(contentWidth, 0));
     }
 
-    const start = this.formatDay(first);
-    const end = this.formatDay(last);
+    const crossYear = new Date(first).getFullYear() !== new Date(last).getFullYear();
+    let start = this.formatDay(first, crossYear);
+    let end = this.formatDay(last, crossYear);
+    if (crossYear && chartWidth <= visibleWidth(start + end)) {
+      const compact: Intl.DateTimeFormatOptions = { month: "numeric", day: "numeric", year: "2-digit" };
+      start = new Date(first).toLocaleDateString("en-US", compact);
+      end = new Date(last).toLocaleDateString("en-US", compact);
+    }
     const startWidth = visibleWidth(start);
     const endWidth = visibleWidth(end);
-    if (chartWidth < startWidth + endWidth) return undefined;
+    if (chartWidth <= startWidth + endWidth) {
+      // The row below the chart can borrow the empty space below the Y axis.
+      const gap = contentWidth - startWidth - endWidth;
+      return gap > 0 ? start + " ".repeat(gap) + end : undefined;
+    }
 
     const ticks: Array<{ position: number; label: string }> = [
       { position: 0, label: start },
       { position: chartWidth - endWidth, label: end },
     ];
-    const middle = this.formatDay(days[Math.floor((days.length - 1) / 2)]!.dayStart);
+    const index = Math.floor((days.length - 1) / 2);
+    const middle = this.formatDay(days[index]!.dayStart, crossYear);
     const middleWidth = visibleWidth(middle);
-    const middlePosition = Math.floor((chartWidth - middleWidth) / 2);
+    // Match the sample's Braille dot column, including on even-length ranges.
+    const dot = Math.round(index / (days.length - 1) * (2 * chartWidth - 1));
+    const middlePosition = Math.floor(dot / 2) - Math.floor(middleWidth / 2);
     if (
       days.length > 2 &&
       middlePosition >= startWidth + 3 &&
@@ -507,10 +545,11 @@ export class NeonStudioComponent implements Component {
     return truncateToWidth(line, Math.max(contentWidth, 0));
   }
 
-  private formatDay(dayStart: number): string {
+  private formatDay(dayStart: number, includeYear = false): string {
     return new Date(dayStart).toLocaleDateString("en-US", {
       month: "short",
       day: "numeric",
+      year: includeYear ? "numeric" : undefined,
     });
   }
 
@@ -523,7 +562,7 @@ export class NeonStudioComponent implements Component {
     return `${Math.round(rounded / 1_000_000)}M`;
   }
 
-  private ensureDashboardLoaded(): void {
+  private refreshDashboard(): void {
     if (!this.options.loadUsageHistory || this.disposed) {
       this.dashboardState = {
         kind: "error",
@@ -531,14 +570,10 @@ export class NeonStudioComponent implements Component {
       };
       return;
     }
-    if (this.dashboardState.kind === "loading" || this.dashboardState.kind === "ready") {
-      return;
-    }
-
-    this.cancelDashboardLoad();
     const controller = new AbortController();
     this.dashboardAbortController = controller;
-    this.dashboardState = { kind: "loading" };
+    // Keep the last chart on screen while the scanner checks for file changes.
+    if (this.dashboardState.kind !== "ready") this.dashboardState = { kind: "loading" };
     void this.options.loadUsageHistory(controller.signal).then((history) => {
       if (this.disposed || controller.signal.aborted || this.dashboardAbortController !== controller) {
         return;

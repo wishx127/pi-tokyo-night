@@ -26,21 +26,13 @@ function parseNumber(value: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function parsePrimaryWindow(headers: Record<string, string>): UsageWindow | undefined {
-  const used = parseNumber(headers["x-codex-primary-used-percent"]);
-  const win = parseNumber(headers["x-codex-primary-window-minutes"]);
-  const reset = parseNumber(headers["x-codex-primary-reset-after-seconds"]);
+function parseWindow(headers: Record<string, string>, name: "primary" | "secondary"): UsageWindow | undefined {
+  const used = parseNumber(headers[`x-codex-${name}-used-percent`]);
+  const win = parseNumber(headers[`x-codex-${name}-window-minutes`]);
+  const rawReset = headers[`x-codex-${name}-reset-after-seconds`];
+  const reset = parseNumber(rawReset);
 
-  if (used == null || win == null || reset == null) return undefined;
-  return { usedPercent: used, windowMinutes: win, resetsInSeconds: reset };
-}
-
-function parseSecondaryWindow(headers: Record<string, string>): UsageWindow | undefined {
-  const used = parseNumber(headers["x-codex-secondary-used-percent"]);
-  const win = parseNumber(headers["x-codex-secondary-window-minutes"]);
-  const reset = parseNumber(headers["x-codex-secondary-reset-after-seconds"]);
-
-  if (used == null || win == null || reset == null) return undefined;
+  if (used == null || win == null || (rawReset != null && reset == null)) return undefined;
   return { usedPercent: used, windowMinutes: win, resetsInSeconds: reset };
 }
 
@@ -49,8 +41,8 @@ export function parseHeaders(
 ): UsageSnapshot | undefined {
   const lower: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
-  const primary = parsePrimaryWindow(lower);
-  const secondary = parseSecondaryWindow(lower);
+  const primary = parseWindow(lower, "primary");
+  const secondary = parseWindow(lower, "secondary");
   if (!primary && !secondary) return undefined;
   return { primary, secondary, capturedAt: Date.now() };
 }

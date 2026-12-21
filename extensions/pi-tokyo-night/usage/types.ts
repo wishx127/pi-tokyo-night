@@ -6,7 +6,8 @@
 export interface UsageWindow {
   readonly usedPercent: number;
   readonly windowMinutes: number;
-  readonly resetsInSeconds: number;
+  /** Missing means no deadline was reported. Zero means the window has expired. */
+  readonly resetsInSeconds?: number;
 }
 
 export interface UsageSnapshot {

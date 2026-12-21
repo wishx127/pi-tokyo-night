@@ -63,6 +63,7 @@ import {
   isCodexModel,
   isKimiModel,
   isKimiUsageOriginAllowed,
+  nextQuotaRefreshMs,
   resolveKimiApiKey,
   type KimiUsageStore,
 } from "./usage";
@@ -119,10 +120,11 @@ type SessionState = {
   refreshScheduler: RefreshScheduler | undefined;
   renderRecovery: RenderRecoveryCoordinator | undefined;
   terminalRecovery: { dispose(): void } | undefined;
-  codexCountdownRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
+  quotaRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
   working: NativeWorkingState;
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
+  usageRetryTimer?: ReturnType<typeof setTimeout>;
   liveUsage: LiveSessionUsage | undefined;
   pendingAssistant: { previousCount: number; message?: { responseId?: string; timestamp: number } } | undefined;
   liveUsageFinalizing: boolean;
@@ -151,10 +153,10 @@ function renderTokyoWorkingFrame(theme: Theme | undefined, elapsedMs: number): s
   return palette?.fg("workingText", glyph) ?? glyph;
 }
 
-const CODEX_COUNTDOWN_REFRESH_MS = 30_000;
 const LIVE_USAGE_RECONCILE_BASE_DELAY_MS = 50;
 const LIVE_USAGE_RECONCILE_MAX_DELAY_MS = 800;
 const LIVE_USAGE_RECONCILE_MAX_ATTEMPTS = 20;
+const USAGE_READ_RETRY_DELAYS_MS = [250, 1000, 3000] as const;
 const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
 const KIMI_POLL_INTERVAL_MS = 60_000;
 const KIMI_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const;
@@ -692,29 +694,29 @@ export function registerTokyoNightExtension(
     }
   };
 
-  const scheduleCodexRefresh = (session: SessionState): void => {
+  const scheduleQuotaRefresh = (session: SessionState): void => {
+    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
+    session.quotaRefreshTimeout = undefined;
     const config = configManager.get();
-    const snapshot = codexUsageStore.getSnapshot();
-    const enabled = isCurrent(session) && session.mode === "tui" && session.hasUI &&
-      config.statusModules.quota && config.codexQuota && isCodexModel(activeModel) &&
-      snapshot?.primary && Date.now() - snapshot.capturedAt < snapshot.primary.resetsInSeconds * 1000;
-    if (!enabled) {
-      if (session.codexCountdownRefreshTimeout !== undefined) clearTimeout(session.codexCountdownRefreshTimeout);
-      session.codexCountdownRefreshTimeout = undefined;
-      return;
-    }
-    if (session.codexCountdownRefreshTimeout !== undefined) return;
-    session.codexCountdownRefreshTimeout = setTimeout(() => {
-      session.codexCountdownRefreshTimeout = undefined;
+    if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI || !config.statusModules.quota) return;
+    const snapshot = config.codexQuota && isCodexModel(activeModel)
+      ? codexUsageStore.getSnapshot()
+      : canPollKimi(session, session.context.model) ? session.kimiUsageStore.getSnapshot() : undefined;
+    const delay = nextQuotaRefreshMs(snapshot);
+    if (!Number.isFinite(delay)) return;
+    session.quotaRefreshTimeout = setTimeout(() => {
+      session.quotaRefreshTimeout = undefined;
       requestStatusRenderFor(session);
-      scheduleCodexRefresh(session);
-    }, CODEX_COUNTDOWN_REFRESH_MS);
+      scheduleQuotaRefresh(session);
+    }, Math.min(delay, 2_147_483_647));
+    session.quotaRefreshTimeout.unref?.();
   };
 
   const expireKimiSnapshot = (session: SessionState): void => {
     const snapshot = session.kimiUsageStore.getSnapshot();
     if (!snapshot || Date.now() - snapshot.capturedAt < KIMI_SNAPSHOT_MAX_AGE_MS) return;
     session.kimiUsageStore.clearSnapshot();
+    scheduleQuotaRefresh(session);
     requestStatusRenderFor(session);
   };
 
@@ -762,6 +764,7 @@ export function registerTokyoNightExtension(
         kimiNextPollAt = 0;
         kimiFailureLogged = false;
         session.kimiUsageStore.setSnapshot(result.snapshot);
+        scheduleQuotaRefresh(session);
         requestStatusRenderFor(session);
       } else {
         recordKimiFailure(session, new Error(result.error));
@@ -779,7 +782,10 @@ export function registerTokyoNightExtension(
     const model = session?.context.model;
     if (!session || !canPollKimi(session, model)) {
       stopKimiPolling();
-      session?.kimiUsageStore.clearSnapshot();
+      if (session?.kimiUsageStore.getSnapshot()) {
+        session.kimiUsageStore.clearSnapshot();
+        scheduleQuotaRefresh(session);
+      }
       return;
     }
     if (kimiPollTimer !== undefined && kimiPollSession === session && kimiPollModel === model) return;
@@ -836,8 +842,9 @@ export function registerTokyoNightExtension(
     abortBranch(session.branch);
     session.branch.requestToken += 1;
     session.refreshScheduler?.dispose();
-    if (session.codexCountdownRefreshTimeout !== undefined) clearTimeout(session.codexCountdownRefreshTimeout);
-    session.codexCountdownRefreshTimeout = undefined;
+    if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
+    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
+    session.quotaRefreshTimeout = undefined;
     clearLiveUsageReconcile(session);
   };
 
@@ -961,6 +968,8 @@ export function registerTokyoNightExtension(
       getPalette: () =>
         session.ui.theme ? createTokyoNightPalette(session.ui.theme) : undefined,
     };
+    let retryLeaf: string | null | undefined;
+    let retryCount = 0;
     const renderStatusLines = (width: number, theme: Theme): string[] => {
       if (!isCurrent(session)) return [];
       const outputWidth = safeTerminalWidth(width);
@@ -1003,6 +1012,23 @@ export function registerTokyoNightExtension(
           session.kimiUsageStore,
           replyPersisted(session) ? undefined : session.liveUsage,
           session.outputTps ?? session.outputTpsLast,
+          (incomplete) => {
+            // A static panel may not get another frame after a failed read.
+            if (!incomplete || retryLeaf !== leafId) {
+              if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
+              session.usageRetryTimer = undefined;
+              retryLeaf = leafId;
+              retryCount = 0;
+            }
+            const delay = USAGE_READ_RETRY_DELAYS_MS[retryCount];
+            if (!incomplete || delay === undefined || session.usageRetryTimer !== undefined) return;
+            session.usageRetryTimer = setTimeout(() => {
+              session.usageRetryTimer = undefined;
+              retryCount++;
+              requestStatusRenderFor(session);
+            }, delay);
+            session.usageRetryTimer.unref?.();
+          },
         );
         return buildStatusWidgetLines(
           outputWidth,
@@ -1253,7 +1279,7 @@ export function registerTokyoNightExtension(
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || !configManager.get().codexQuota || !isCodexModel(ctx.model)) return;
     if (codexUsageStore.captureFromHeaders(event.headers)) {
-      scheduleCodexRefresh(session);
+      scheduleQuotaRefresh(session);
       if (configManager.get().statusModules.quota) requestStatusRenderFor(session);
     }
   });
@@ -1265,7 +1291,7 @@ export function registerTokyoNightExtension(
     resetOutputTps(session);
     activeModel = event.model;
     codexUsageStore.clearSnapshot();
-    scheduleCodexRefresh(session);
+    scheduleQuotaRefresh(session);
     refreshKimi();
     requestStatusRenderFor(session);
   });
@@ -1319,7 +1345,7 @@ export function registerTokyoNightExtension(
       refreshScheduler: undefined,
       renderRecovery: undefined,
       terminalRecovery: undefined,
-      codexCountdownRefreshTimeout: undefined,
+      quotaRefreshTimeout: undefined,
       working: {
         active: false,
         phase: "waiting",
@@ -1639,7 +1665,7 @@ export function registerTokyoNightExtension(
                 (change.kind === "config" && change.key === "codexQuota") ||
                 (change.kind === "status" && change.key === "quota")
               ) {
-                scheduleCodexRefresh(studioSession);
+                scheduleQuotaRefresh(studioSession);
               }
               if (
                 (change.kind === "config" && change.key === "kimiQuota") ||
