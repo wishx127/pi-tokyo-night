@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import * as errors from "./errors";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -406,7 +407,7 @@ describe("TokyoConfigManager persistence", () => {
     vi.spyOn(fs.promises, "rename").mockImplementation(() => {
       throw new Error("rename failed");
     });
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const manager = new TokyoConfigManager();
     await manager.read();
@@ -428,8 +429,8 @@ describe("TokyoConfigManager persistence", () => {
     );
     expect(error).toHaveBeenCalledOnce();
     expect(error).toHaveBeenCalledWith(
-      "[pi-tokyo-night] migrateLegacyTokyoConfig:",
       expect.objectContaining({ message: "rename failed" }),
+      "migrateLegacyTokyoConfig",
     );
   });
 
@@ -457,7 +458,7 @@ describe("TokyoConfigManager persistence", () => {
   });
 
   it("silently falls back to defaults when both config sources are missing", async () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const manager = new TokyoConfigManager();
     manager.set("panel", false);
 
@@ -605,7 +606,7 @@ describe("TokyoConfigManager persistence", () => {
       path.join(tempDir, "settings.json"),
       JSON.stringify({ "pi-tokyo-night": { panel: false } }),
     );
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const manager = new TokyoConfigManager();
     await manager.read();
@@ -652,7 +653,7 @@ describe("TokyoConfigManager persistence", () => {
 
   it("resets to defaults when legacy settings are damaged", async () => {
     fs.writeFileSync(path.join(tempDir, "settings.json"), "{not json");
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const manager = new TokyoConfigManager();
     manager.set("panel", false);
 
@@ -732,7 +733,7 @@ describe("TokyoConfigManager persistence", () => {
     vi.spyOn(fs.promises, "rename").mockImplementation(() => {
       throw new Error("rename failed");
     });
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     expect(await manager.write()).toBe(false);
     expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(original);

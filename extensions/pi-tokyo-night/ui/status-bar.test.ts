@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as errors from "../core/errors";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Theme, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -873,7 +874,7 @@ describe("buildStatusLine", () => {
   });
 
   it("retries failed session reads without waiting for the leaf to change", () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const getEntries = vi.fn(() => [makeAssistant(100, 10, 100)])
       .mockImplementationOnce(() => { throw new Error("temporary read failure"); });
     const ctx = makeContext([], undefined, {

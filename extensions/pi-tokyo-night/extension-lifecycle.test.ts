@@ -14,7 +14,7 @@ import extension, {
 import * as usageHistory from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
 import { RainAnimationManager } from "./rain/rain-manager";
-import { createTokyoNightErrorSink, flushConsoleLogWrites } from "./core/console-bridge";
+import { createTokyoNightErrorSink, flushErrorLogWrites } from "./core/error-log";
 import type { observeTerminalRecovery, TerminalRecoveryCallbacks } from "./core/terminal-recovery";
 
 const theme = { name: "existing-theme", fg: (_color: string, text: string) => text } as any;
@@ -2160,7 +2160,7 @@ describe("public layout and lifecycle contract", () => {
     } finally {
       release();
       await shutdown;
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

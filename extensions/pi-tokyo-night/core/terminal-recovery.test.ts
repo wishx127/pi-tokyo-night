@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as errors from "./errors";
 import { Editor, StdinBuffer } from "@earendil-works/pi-tui";
 import { observeTerminalRecovery, type TerminalRecoveryTarget } from "./terminal-recovery";
 
@@ -201,14 +202,14 @@ describe("terminal recovery event adapter", () => {
     const fixture = makeFixture();
     const error = new Error("recovery callback failed");
     fixture.callbacks.onFocus.mockImplementation(() => { throw error; });
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const first = observeTerminalRecovery(fixture.target, fixture.callbacks, fixture.sources);
     const secondCallbacks = { onFocus: vi.fn(), onResize: vi.fn(), onActive: vi.fn() };
     const second = observeTerminalRecovery(fixture.target, secondCallbacks, fixture.sources);
     try {
       expect(() => fixture.input.emit("data", "\x1b[I")).not.toThrow();
       expect(secondCallbacks.onFocus).toHaveBeenCalledWith(true);
-      expect(log).toHaveBeenCalledWith("[pi-tokyo-night] terminal recovery callback:", error);
+      expect(log).toHaveBeenCalledWith(error, "terminal recovery callback");
     } finally {
       first?.dispose();
       second?.dispose();
@@ -223,7 +224,7 @@ describe("terminal recovery event adapter", () => {
     const error = new Error("initial observation failed");
     if (failure === "write") fixture.terminal.write.mockImplementationOnce(() => { throw error; });
     else fixture.callbacks.onActive.mockImplementationOnce(() => { throw error; });
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     try {
       expect(observeTerminalRecovery(fixture.target, fixture.callbacks, fixture.sources)).toBeUndefined();
       expect(fixture.input.listenerCount("data")).toBe(0);
@@ -244,7 +245,7 @@ describe("terminal recovery event adapter", () => {
     const observer = observeTerminalRecovery(fixture.target, fixture.callbacks, fixture.sources);
     fixture.reply("\x1b[?1004;2$y");
     fixture.terminal.write.mockImplementationOnce(() => { throw new Error("terminal closed"); });
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     try {
       expect(() => observer?.dispose()).not.toThrow();
       expect(fixture.input.listenerCount("data")).toBe(0);
@@ -407,7 +408,7 @@ describe("terminal recovery event adapter", () => {
       return () => { fixture.replyListeners.delete(listener); throw new Error("listener cleanup failed"); };
     });
     const observer = observeTerminalRecovery(fixture.target, fixture.callbacks, fixture.sources);
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     try {
       expect(() => observer?.dispose()).not.toThrow();
       expect(fixture.input.listenerCount("data")).toBe(0);

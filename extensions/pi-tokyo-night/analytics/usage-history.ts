@@ -9,7 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 
 export type DashboardRange = 3 | 7 | 30 | "all";
 
@@ -53,26 +53,20 @@ export interface ReadUsageHistoryOptions {
   cachePath?: string | null;
 }
 
-type ParsedUsageRecord = {
-  record: UsageRecord;
-  key?: string;
-};
+type CachedUsageRecord = UsageRecord & { key?: string };
 
-type CachedUsageRecord = {
-  timestamp: number;
-  provider: string;
-  model: string;
-  tokens: number;
-  key?: string;
-};
-
-type CachedFileState = {
-  size: number;
-  mtimeMs: number;
+type SessionUsage = {
+  sessionId?: string;
+  parentSession?: string;
   records: CachedUsageRecord[];
 };
 
-const USAGE_HISTORY_CACHE_VERSION = 2;
+type CachedFileState = SessionUsage & {
+  size: number;
+  mtimeMs: number;
+};
+
+const USAGE_HISTORY_CACHE_VERSION = 3;
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
 
 export function getUsageHistoryCachePath(agentDir = getAgentDir()): string {
@@ -199,18 +193,20 @@ function parseTimestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function parseAssistantUsageEntry(line: string): ParsedUsageRecord | undefined {
+function parseSessionEntry(line: string, awaitingHeader: boolean): Record<string, unknown> | undefined {
   // Skip the large tool-result and user-content lines that dominate session
   // histories before parsing JSON. The shape check below rejects false matches.
-  if (!line.includes('"role"') || !line.includes('"assistant"')) return undefined;
-
-  let entry: unknown;
+  if (!awaitingHeader && (!line.includes('"role"') || !line.includes('"assistant"'))) return undefined;
   try {
-    entry = JSON.parse(line);
+    const entry: unknown = JSON.parse(line);
+    return isRecord(entry) ? entry : undefined;
   } catch {
     return undefined;
   }
-  if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) {
+}
+
+function parseAssistantUsageEntry(entry: Record<string, unknown>): CachedUsageRecord | undefined {
+  if (entry.type !== "message" || !isRecord(entry.message)) {
     return undefined;
   }
 
@@ -229,16 +225,15 @@ function parseAssistantUsageEntry(line: string): ParsedUsageRecord | undefined {
   const timestamp = parseTimestamp(message.timestamp) ?? parseTimestamp(entry.timestamp);
   if (tokens <= 0 || timestamp === undefined) return undefined;
 
-  const record = {
+  return {
     timestamp,
     provider,
     model,
     tokens,
-  };
-  const id = typeof entry.id === "string" ? entry.id : "";
-  return {
-    record,
-    ...(id ? { key: `id:${id}` } : {}),
+    // A fork may re-chain parentId but preserves the original message and usage.
+    key: typeof entry.id === "string" && entry.id
+      ? JSON.stringify([entry.id, parseTimestamp(entry.timestamp), timestamp, provider, model, input, output, cacheWrite])
+      : undefined,
   };
 }
 
@@ -254,14 +249,6 @@ function shouldDiscardLargeLine(line: string): boolean {
   const directRole = DIRECT_MESSAGE_ROLE_PATTERN.exec(line)?.[1];
   if (directRole !== undefined) return directRole !== "assistant";
   return !MESSAGE_OBJECT_PATTERN.test(line);
-}
-
-function appendUsageRecord(
-  line: string,
-  records: ParsedUsageRecord[],
-): void {
-  const parsed = parseAssistantUsageEntry(line);
-  if (parsed) records.push(parsed);
 }
 
 async function collectSessionFiles(
@@ -293,10 +280,10 @@ async function collectSessionFiles(
 
 async function readSessionFile(
   filePath: string,
-  records: ParsedUsageRecord[],
   signal?: AbortSignal,
-): Promise<boolean> {
-  if (signal?.aborted) return false;
+): Promise<SessionUsage | undefined> {
+  if (signal?.aborted) return undefined;
+  const session: SessionUsage = { records: [] };
 
   let stream: ReturnType<typeof createReadStream> | undefined;
   const abortStream = (): void => {
@@ -307,10 +294,11 @@ async function readSessionFile(
     stream = createReadStream(filePath, { encoding: "utf8" });
     if (signal?.aborted) {
       stream.destroy();
-      return false;
+      return undefined;
     }
     let line = "";
     let discardLine = false;
+    let awaitingHeader = true;
     const appendChunk = (chunk: string): void => {
       if (discardLine) return;
       line += chunk;
@@ -324,7 +312,18 @@ async function readSessionFile(
     };
     const finishLine = (): void => {
       if (!discardLine) {
-        appendUsageRecord(line, records);
+        const entry = parseSessionEntry(line, awaitingHeader);
+        if (entry) {
+          if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
+            session.sessionId = entry.id;
+            if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
+          }
+          awaitingHeader = false;
+          const parsed = parseAssistantUsageEntry(entry);
+          if (parsed) session.records.push(parsed);
+        }
+      } else {
+        awaitingHeader = false;
       }
       line = "";
       discardLine = false;
@@ -333,7 +332,7 @@ async function readSessionFile(
     for await (const chunk of stream) {
       if (signal?.aborted) {
         stream.destroy();
-        return false;
+        return undefined;
       }
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       let offset = 0;
@@ -351,12 +350,12 @@ async function readSessionFile(
     if (line.length > 0 && !signal?.aborted) finishLine();
   } catch {
     // Do not cache an empty or partial read under an unchanged fingerprint.
-    return false;
+    return undefined;
   } finally {
     signal?.removeEventListener("abort", abortStream);
     stream?.destroy();
   }
-  return !signal?.aborted;
+  return signal?.aborted ? undefined : session;
 }
 
 function isCachedUsageRecord(value: unknown): value is CachedUsageRecord {
@@ -398,6 +397,8 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     if (
       typeof entry.size !== "number" || !Number.isFinite(entry.size) ||
       typeof entry.mtimeMs !== "number" || !Number.isFinite(entry.mtimeMs) ||
+      (entry.sessionId !== undefined && typeof entry.sessionId !== "string") ||
+      (entry.parentSession !== undefined && typeof entry.parentSession !== "string") ||
       !Array.isArray(entry.records) || !entry.records.every(isCachedUsageRecord)
     ) {
       continue;
@@ -405,6 +406,8 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     cache.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      sessionId: entry.sessionId,
+      parentSession: entry.parentSession,
       records: entry.records,
     });
   }
@@ -458,17 +461,6 @@ async function saveUsageHistoryCache(
   }
 }
 
-function cacheRecords(records: readonly ParsedUsageRecord[]): CachedUsageRecord[] {
-  return records.map(({ record, key }) => ({ ...record, ...(key ? { key } : {}) }));
-}
-
-function cachedRecords(records: readonly CachedUsageRecord[]): ParsedUsageRecord[] {
-  return records.map(({ timestamp, provider, model, tokens, key }) => ({
-    record: { timestamp, provider, model, tokens },
-    ...(key ? { key } : {}),
-  }));
-}
-
 function cacheFingerprint(metadata: { size: number; mtimeMs: number }): {
   size: number;
   mtimeMs: number;
@@ -479,15 +471,51 @@ function cacheFingerprint(metadata: { size: number; mtimeMs: number }): {
   };
 }
 
-function dedupeUsageRecords(records: readonly ParsedUsageRecord[]): UsageRecord[] {
-  const seen = new Set<string>();
-  const result: UsageRecord[] = [];
-  for (const entry of records) {
-    if (entry.key !== undefined) {
-      if (seen.has(entry.key)) continue;
-      seen.add(entry.key);
+function sessionPath(filePath: string): string {
+  return /^[a-z]:[\\/]|^[/\\]{2}/i.test(filePath)
+    ? win32.normalize(filePath).toLowerCase()
+    : posix.normalize(filePath);
+}
+
+function dedupeUsageRecords(sessions: Map<string, SessionUsage>): UsageRecord[] {
+  // Pi names sessions <ISO timestamp>_<session ID>.jsonl. After moving a
+  // directory, only use a filename as a fallback when it is unambiguous.
+  const byName = new Map<string, string | undefined>();
+  for (const [path, session] of sessions) {
+    const name = win32.basename(path).toLowerCase();
+    const match = /^\d{4}-\d\d-\d\dt\d\d-\d\d-\d\d-\d{3}z_(.+)\.jsonl$/.exec(name);
+    if (match) {
+      const matches = match[1] === session.sessionId?.toLowerCase();
+      byName.set(name, matches && !byName.has(name) ? path : undefined);
     }
-    result.push(entry.record);
+  }
+
+  // Follow only links in the scan. Siblings can share a deleted parent,
+  // and a malformed cycle must terminate without opening any other files.
+  const groups = new Map<string, Set<string>>();
+  const result: UsageRecord[] = [];
+  for (const [filePath, session] of sessions) {
+    let source = filePath;
+    const chain = new Set<string>();
+    while (!groups.has(source) && !chain.has(source)) {
+      chain.add(source);
+      const parent = sessions.get(source)?.parentSession;
+      if (!parent) break;
+      const target = sessionPath(win32.isAbsolute(parent)
+        ? parent
+        : resolve(dirname(source), parent.replaceAll("\\", "/")));
+      source = sessions.has(target) ? target : byName.get(win32.basename(target).toLowerCase()) ?? target;
+    }
+    const seen = groups.get(source) ?? new Set<string>();
+    for (const path of chain) groups.set(path, seen);
+
+    for (const { key, timestamp, provider, model, tokens } of session.records) {
+      if (key) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      result.push({ timestamp, provider, model, tokens });
+    }
   }
   return result;
 }
@@ -512,7 +540,7 @@ export async function readUsageHistory(
 
   files.sort();
   const current = new Map<string, CachedFileState>();
-  const uncachedRecords: ParsedUsageRecord[] = [];
+  const sessions = new Map<string, SessionUsage>();
   const scannedFiles = new Set<string>();
   let dirty = false;
 
@@ -528,30 +556,27 @@ export async function readUsageHistory(
     scannedFiles.add(filePath);
 
     const cached = previous.get(filePath);
+    const path = sessionPath(resolve(filePath));
     if (cached && cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
       current.set(filePath, cached);
+      sessions.set(path, cached);
       continue;
     }
 
     dirty = true;
-    const parsed: ParsedUsageRecord[] = [];
-    const completed = await readSessionFile(filePath, parsed, options.signal);
+    const parsed = await readSessionFile(filePath, options.signal);
     if (options.signal?.aborted) return null;
-    if (!completed) continue;
+    if (!parsed) continue;
+    sessions.set(path, parsed);
 
     try {
       const after = cacheFingerprint(await stat(filePath));
       if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
-        current.set(filePath, {
-          ...before,
-          records: cacheRecords(parsed),
-        });
-        continue;
+        current.set(filePath, { ...before, ...parsed });
       }
     } catch {
       // A live append or deletion remains usable for this view, but is not cached.
     }
-    uncachedRecords.push(...parsed);
   }
 
   for (const filePath of previous.keys()) {
@@ -565,12 +590,8 @@ export async function readUsageHistory(
     if (options.signal?.aborted) return null;
   }
 
-  const parsedRecords = [
-    ...Array.from(current.values()).flatMap((state) => cachedRecords(state.records)),
-    ...uncachedRecords,
-  ];
   return {
-    records: dedupeUsageRecords(parsedRecords),
+    records: dedupeUsageRecords(sessions),
     collectedAt: now.getTime(),
   };
 }

@@ -1,5 +1,5 @@
 import {
-  EXT_PREFIX,
+  handleExtensionError,
   isStaleExtensionContextError,
 } from "../core/errors";
 import { TokyoConfigManager } from "../core/config";
@@ -517,7 +517,7 @@ export class RainAnimationManager {
           return;
         }
         this.consecutiveRenderFailures += 1;
-        console.error(`${EXT_PREFIX} rain animation render request failed:`, err);
+        handleExtensionError(err, "rain animation render request failed");
         if (this.consecutiveRenderFailures >= MAX_RENDER_FAILURES) {
           this.stop();
           return;

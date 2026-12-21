@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as errors from "../core/errors";
 import { RainAnimationManager } from "./rain-manager";
 import { TokyoConfigManager, DEFAULT_CONFIG } from "../core/config";
 import { resolveRainRuntimeProfile } from "./rain-profile";
@@ -1054,7 +1055,7 @@ describe("RainAnimationManager", () => {
 
   it("stale extension context error thrown by requestRender is silently ignored", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const staleError = new Error("This extension instance is stale");
     const requestRender = vi.fn().mockImplementation(() => {
@@ -1064,17 +1065,17 @@ describe("RainAnimationManager", () => {
 
     mgr.start();
 
-    // Must not throw, must stop the stale timer, and must not call console.error.
+    // Must not throw, must stop the stale timer, and must not report a stale context.
     expect(() => vi.advanceTimersByTime(100)).not.toThrow();
     expect(mgr.isRunning).toBe(false);
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
   });
 
-  // ── 7b. Non-stale error is logged via console.error ───────────────────────
+  // ── 7b. Non-stale errors reach the extension log ───────────────────────
 
   it("non-stale render failures stop retries after a bounded number of attempts", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const genericError = new Error("Something went wrong");
     const requestRender = vi.fn().mockImplementation(() => {
@@ -1086,15 +1087,14 @@ describe("RainAnimationManager", () => {
 
     expect(() => vi.advanceTimersByTime(1000)).not.toThrow();
     expect(requestRender).toHaveBeenCalledTimes(3);
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(3);
+    expect(report).toHaveBeenCalledTimes(3);
     expect(mgr.isRunning).toBe(false);
-    // First arg must include the EXT_PREFIX.
-    expect(consoleErrorSpy.mock.calls[0][0]).toContain("[pi-tokyo-night]");
+    expect(report).toHaveBeenCalledWith(genericError, "rain animation render request failed");
   });
 
   it("resets the failure streak after a successful render request", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const requestRender = vi
       .fn()
       .mockImplementationOnce(() => {
@@ -1109,7 +1109,7 @@ describe("RainAnimationManager", () => {
     vi.advanceTimersByTime(400);
 
     expect(requestRender).toHaveBeenCalledTimes(4);
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledTimes(2);
     expect(mgr.isRunning).toBe(true);
     mgr.stop();
   });

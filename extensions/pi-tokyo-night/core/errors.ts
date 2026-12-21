@@ -1,5 +1,6 @@
-/** Unified log prefix for all extension error messages. */
-export const EXT_PREFIX = "[pi-tokyo-night]";
+import { createTokyoNightErrorSink } from "./error-log";
+
+const logError = createTokyoNightErrorSink();
 
 export type ExtensionErrorSink = (err: unknown, context: string) => void;
 
@@ -19,5 +20,5 @@ export function isStaleExtensionContextError(err: unknown): boolean {
  *  with the standard prefix. */
 export function handleExtensionError(err: unknown, context: string): void {
   if (isStaleExtensionContextError(err)) return;
-  console.error(`${EXT_PREFIX} ${context}:`, err);
+  logError(err, context);
 }

@@ -213,7 +213,7 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
-  it("rebuilds version 1 caches that may contain incomplete reads even if metadata matches", async () => {
+  it.each([1, 2])("rebuilds version %i caches even if metadata matches", async (version) => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const sessionFile = join(sessionsDirectory, "session.jsonl");
     const cachePath = join(sessionsDirectory, "usage-cache.json");
@@ -230,7 +230,7 @@ describe("summarizeUsageHistory", () => {
       }));
       const { size, mtimeMs } = await stat(sessionFile);
       await writeFile(cachePath, JSON.stringify({
-        version: 1,
+        version,
         files: { [sessionFile]: { size, mtimeMs, records: [] } },
       }));
 
@@ -482,41 +482,133 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
-  it("does not double count an assistant entry copied into a forked session", async () => {
+  const assistant = {
+    type: "message",
+    id: "a1b2c3d4",
+    parentId: "label",
+    timestamp: "2026-03-10T08:00:00.000Z",
+    message: {
+      role: "assistant",
+      timestamp: localDate(2026, 2, 10, 8),
+      provider: "openai",
+      model: "gpt",
+      usage: { input: 10, output: 5, cacheWrite: 2 },
+    },
+  };
+
+  function session(id: string, parentSession?: string, entry = assistant): string {
+    return JSON.stringify({ type: "session", version: 3, id, parentSession }) + "\n" +
+      JSON.stringify(entry) + "\n";
+  }
+
+  it("keeps identical entry IDs and usage in unrelated sessions and headerless imports", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
-    const now = new Date(2026, 2, 10, 15);
-    const originalEntry = JSON.stringify({
-      type: "message",
-      id: "shared-assistant-entry",
-      timestamp: "2026-03-10T08:00:00.000Z",
-      message: {
-        role: "assistant",
-        timestamp: localDate(2026, 2, 10, 8),
-        provider: "openai",
-        model: "gpt",
-        usage: { input: 10, output: 5, cacheWrite: 2 },
-      },
-    }) + "\n";
-    const forkedCopy = JSON.stringify({
-      type: "message",
-      id: "shared-assistant-entry",
-      timestamp: "2026-03-10T09:00:00.000Z",
-      message: {
-        role: "assistant",
-        timestamp: localDate(2026, 2, 10, 9),
-        provider: "openai",
-        model: "gpt",
-        usage: { input: 10, output: 5, cacheWrite: 2 },
-      },
-    }) + "\n";
     try {
-      await mkdir(join(sessionsDirectory, "fork"), { recursive: true });
-      await writeFile(join(sessionsDirectory, "original.jsonl"), originalEntry);
-      await writeFile(join(sessionsDirectory, "fork", "copy.jsonl"), forkedCopy);
+      await mkdir(join(sessionsDirectory, "other"));
+      await writeFile(join(sessionsDirectory, "run.jsonl"), session("one"));
+      await writeFile(join(sessionsDirectory, "other", "run.jsonl"), session("two"));
+      await writeFile(join(sessionsDirectory, "a.jsonl"), JSON.stringify(assistant));
+      await writeFile(join(sessionsDirectory, "b.jsonl"), JSON.stringify(assistant));
 
-      const history = await readUsageHistory({ sessionsDirectory, now });
+      const history = await readUsageHistory({ sessionsDirectory });
 
-      expect(summarizeUsageHistory(history!, 3, now).totalTokens).toBe(17);
+      expect(history?.records.map((entry) => entry.tokens)).toEqual([17, 17, 17, 17]);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("counts shared history once across forks, including cached descendants of a deleted parent", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const cachePath = join(sessionsDirectory, "usage-cache.json");
+    const original = join(sessionsDirectory, "z.jsonl");
+    const fork = join(sessionsDirectory, "b.jsonl");
+    try {
+      await writeFile(original, session("original"));
+      // Pi re-chains parentId when removing labels, preserving the actual message.
+      await writeFile(fork, session("fork", original, { ...assistant, parentId: "user" }));
+      await writeFile(join(sessionsDirectory, "a.jsonl"), session("grandchild", fork));
+      await writeFile(join(sessionsDirectory, "c.jsonl"), session("sibling", original));
+      const read = () => readUsageHistory({ sessionsDirectory, cachePath });
+
+      expect((await read())?.records).toHaveLength(1);
+      vi.mocked(createReadStream).mockClear();
+      expect((await read())?.records).toHaveLength(1);
+      await rm(original);
+      expect((await read())?.records).toHaveLength(1);
+      expect(createReadStream).not.toHaveBeenCalled();
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps distinct messages with the same ID within related sessions", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const original = join(sessionsDirectory, "original.jsonl");
+    try {
+      await writeFile(original, session("original"));
+      const variants = [
+        { timestamp: localDate(2026, 2, 10, 9) },
+        { model: "other" },
+        { usage: { input: 12, output: 5, cacheWrite: 2 } },
+        { usage: { input: 7, output: 8, cacheWrite: 2 } },
+      ];
+      for (const [index, change] of variants.entries()) {
+        await writeFile(join(sessionsDirectory, `${index}.jsonl`), session(String(index), original, {
+          ...assistant,
+          message: { ...assistant.message, ...change },
+        }));
+      }
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records).toHaveLength(1 + variants.length);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes the first valid session header after empty or malformed lines", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const original = join(sessionsDirectory, "original.jsonl");
+    try {
+      await writeFile(original, session("original"));
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), "\n{bad json\n" + session("fork", original));
+      const options = { sessionsDirectory, cachePath: join(sessionsDirectory, "cache.json") };
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+      expect((await readUsageHistory(options))?.records).toHaveLength(1);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not connect a relocated parent to a file with a different session ID", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const name = "2026-03-10T08-00-00-000Z_original.jsonl";
+    try {
+      await writeFile(join(sessionsDirectory, name), session("unrelated"));
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), session("fork", "/old/" + name));
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records).toHaveLength(2);
+    } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves relocated Pi paths without following external files or looping on malformed ancestry", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const name = "2026-03-10T08-00-00-000Z_original.jsonl";
+    const a = join(sessionsDirectory, "a.jsonl");
+    const b = join(sessionsDirectory, "b.jsonl");
+    try {
+      await writeFile(join(sessionsDirectory, name), session("original"));
+      await writeFile(join(sessionsDirectory, "fork.jsonl"), session("fork", `C:\\old\\${name}`));
+      await writeFile(join(sessionsDirectory, "clone.jsonl"), session("clone", `/old/${name}`));
+      await writeFile(a, session("a", b));
+      await writeFile(b, session("b", a));
+
+      vi.mocked(createReadStream).mockClear();
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records).toHaveLength(2);
+      expect(createReadStream).toHaveBeenCalledTimes(5);
     } finally {
       await rm(sessionsDirectory, { recursive: true, force: true });
     }

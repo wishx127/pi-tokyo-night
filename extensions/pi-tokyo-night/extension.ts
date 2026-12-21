@@ -10,14 +10,8 @@ import { readUsageHistory } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
 import { detectTerminalTheme } from "./core/terminal-theme";
 import { observeTerminalRecovery } from "./core/terminal-recovery";
+import { EXT_PREFIX, flushErrorLogWrites } from "./core/error-log";
 import {
-  createTokyoNightErrorSink,
-  flushConsoleLogWrites,
-  installConsoleLogBridge,
-  type ConsoleLogBridge,
-} from "./core/console-bridge";
-import {
-  EXT_PREFIX,
   handleExtensionError,
   isStaleExtensionContextError,
   type ExtensionErrorSink,
@@ -312,7 +306,6 @@ export function buildStatusWidgetLines(
 export function registerTokyoNightExtension(
   pi: ExtensionAPI,
   dependencies: {
-    installConsoleLogBridge?: typeof installConsoleLogBridge;
     readPiThemeSetting?: typeof readPiThemeSetting;
     writePiThemeSetting?: typeof writePiThemeSetting;
     errorSink?: ExtensionErrorSink;
@@ -322,12 +315,8 @@ export function registerTokyoNightExtension(
 ): void {
   const configManager = new TokyoConfigManager();
   const codexUsageStore = createCodexUsageStore();
-  const installBridge = dependencies.installConsoleLogBridge ?? installConsoleLogBridge;
   const observeRecovery = dependencies.observeTerminalRecovery ?? observeTerminalRecovery;
-  let consoleLogBridge: ConsoleLogBridge | undefined;
-  let consoleBridgeOwnerIdentity: string | undefined;
-  let consoleBridgeOwnerRevision = 0;
-  const errorSink = dependencies.errorSink ?? createTokyoNightErrorSink();
+  const errorSink = dependencies.errorSink ?? handleExtensionError;
   const sessionsByIdentity = new Map<string, SessionState>();
   let activeSession: SessionState | null = null;
   let activeNeonStudio: {
@@ -1265,21 +1254,11 @@ export function registerTokyoNightExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
-    consoleBridgeOwnerRevision += 1;
-    if (isInteractive(ctx)) {
-      consoleLogBridge ??= installBridge();
-      consoleLogBridge.setInteractive(true);
-      consoleBridgeOwnerIdentity = identityKey;
-    } else {
-      consoleLogBridge?.dispose();
-      consoleLogBridge = undefined;
-      consoleBridgeOwnerIdentity = undefined;
-    }
     if (!compatibility.supported) {
       if (!compatibilityWarningShown) {
-        const warning = `${EXT_PREFIX} Pi ${compatibility.version} is below the supported minimum ${compatibility.minimum}; interactive UI resources will not be registered.`;
-        if (ctx.hasUI) ctx.ui.notify(warning, "warning");
-        else console.warn(warning);
+        const warning = `Pi ${compatibility.version} is below the supported minimum ${compatibility.minimum}; interactive UI resources will not be registered.`;
+        if (ctx.hasUI) ctx.ui.notify(`${EXT_PREFIX} ${warning}`, "warning");
+        else errorSink(warning, "Pi compatibility");
         compatibilityWarningShown = true;
       }
       return;
@@ -1688,8 +1667,6 @@ export function registerTokyoNightExtension(
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
-    const shouldDisposeBridge = consoleBridgeOwnerIdentity === identityKey;
-    const bridgeRevision = consoleBridgeOwnerRevision;
     try {
       const session = sessionsByIdentity.get(identityKey);
       if (!session) {
@@ -1705,12 +1682,7 @@ export function registerTokyoNightExtension(
     } finally {
       await sessionRetirement;
       await waitForPanelSaves();
-      if (shouldDisposeBridge && bridgeRevision === consoleBridgeOwnerRevision) {
-        consoleLogBridge?.dispose();
-        consoleLogBridge = undefined;
-        consoleBridgeOwnerIdentity = undefined;
-      }
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
     }
   });
 }

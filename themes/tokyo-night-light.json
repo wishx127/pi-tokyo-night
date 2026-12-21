@@ -11,13 +11,11 @@
     "orange": "#b3500f",
     "teal": "#11746a",
     "text": "#24283b",
-    "white": "#24283b",
     "gray": "#565f89",
     "dimGray": "#697096",
     "darkGray": "#b9bdd3",
     "purpleMuted": "#b4aed6",
     "bgDark": "#e1e2e7",
-    "bgDarker": "#eceef4",
     "bgHighlight": "#d8dae6",
     "userMsgBg": "#e9eaf3",
     "toolPendingBg": "#e2e5ee",
@@ -63,10 +61,10 @@
     "toolDiffContext": "dimGray",
     "syntaxComment": "#7c84a6",
     "syntaxKeyword": "#6636ba",
-    "syntaxFunction": "#2459cc",
+    "syntaxFunction": "blue",
     "syntaxVariable": "#24283b",
     "syntaxString": "#1c784d",
-    "syntaxNumber": "#b3500f",
+    "syntaxNumber": "orange",
     "syntaxType": "#0979a5",
     "syntaxOperator": "#0979a5",
     "syntaxPunctuation": "#0979a5",
@@ -78,5 +76,5 @@
     "thinkingXhigh": "red",
     "bashMode": "yellow"
   },
-  "export": { "pageBg": "#e1e2e7", "cardBg": "#eceef4", "infoBg": "#f3ecda" }
+  "export": { "pageBg": "bgDark", "cardBg": "#eceef4", "infoBg": "#f3ecda" }
 }

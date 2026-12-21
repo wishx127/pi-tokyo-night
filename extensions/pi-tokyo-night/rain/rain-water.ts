@@ -28,6 +28,10 @@ export function rasterizeRainWater(width: number, rows: number, snapshot: RainFr
   const tilt = new Float64Array(contact.length);
   const moon = rainMoonBounds(width, rows);
   const moonCenter = moon.col + moon.columns / 2;
+  // Beyond nine columns even the widest, most displaced beam is invisible:
+  // 0.58 * exp(-((9 - 0.45 - 1.15) / 4)^2) < 0.055.
+  const beamStart = Math.max(0, moonCenter - 9);
+  const beamEnd = moon.curved ? Math.min(width, moonCenter + 9) : 0;
   const time = Number.isFinite(snapshot.time) ? snapshot.time! : 0;
   const index = (col: number, row: number) => (row - horizon) * width + col;
   const strengthAt = (depth: number, seed: number) => 0.18 * depth + 0.64 * variation(seed, 41);
@@ -50,6 +54,10 @@ export function rasterizeRainWater(width: number, rows: number, snapshot: RainFr
 
   for (const splash of snapshot.splashes ?? []) {
     if (!isVisibleImpact(splash, width)) continue;
+    const col = Math.floor(splash.col);
+    const left = Math.max(beamStart, col - 2);
+    const right = Math.min(beamEnd, col + 3);
+    if (left >= right) continue;
     const depth = clamp(splash.depth, 2);
     const life = rainRippleLife(depth);
     const age = splash.age;
@@ -58,20 +66,15 @@ export function rasterizeRainWater(width: number, rows: number, snapshot: RainFr
     const seed = splash.seed ?? Math.floor(splash.col * 12345);
     const strength = strengthAt(depth, seed);
     const center = rainLandingRow(rows, depth);
-    const col = Math.floor(splash.col);
     const travel = clamp((age - 0.12) / (life * 0.80));
     const radius = 0.53 + 1.47 * (1 - (1 - travel) ** 2);
     const flash = smooth((age - 0.12) / 0.22);
     const fade = 1 - smooth((age - life * 0.38) / (life * 0.62));
     const envelope = flash * fade * (0.70 + 0.34 * strength);
 
-    if (!moon.curved) continue;
     const stretch = 1.8 + variation(seed, 29) * 0.48;
     const thickness = 0.45 + variation(seed, 53) * 0.14;
-    const left = Math.max(0, col - 2);
-    const right = Math.min(width - 1, col + 2);
-    for (let x = left; x <= right; x++) {
-      if (Math.abs(x + 0.5 - moonCenter) >= 9) continue;
+    for (let x = left; x < right; x++) {
       const dx = x + 0.5 - splash.col;
       for (let y = horizon; y < rows; y++) {
         // The two sides of the wave tilt the reflected beam in opposite directions.
@@ -86,30 +89,31 @@ export function rasterizeRainWater(width: number, rows: number, snapshot: RainFr
   const cells: WaterCell[] = [];
   for (let row = horizon; row < rows; row++) {
     const depth = (row - horizon + 0.5) / waterRows;
-    const beamCenter = moonCenter + Math.sin(time * 0.28 + depth) * 0.45;
+    const beamCenter = moon.curved ? moonCenter + Math.sin(time * 0.28 + depth) * 0.45 : 0;
     const beamWidth = 1.5 + depth * 2.5;
     for (let col = 0; col < width; col++) {
       const cell = index(col, row);
-      const refraction = Math.tanh(tilt[cell] * 1.8);
-      const reflectedCol = col + refraction * 1.15;
-      const swell = Math.sin(reflectedCol * 0.51 - time * 0.48 + row * 1.3);
-      const highlight = (0.5 + 0.5 * swell) ** 4;
-      const beam = moon.curved ? Math.exp(-(((reflectedCol + 0.5 - beamCenter) / beamWidth) ** 2)) : 0;
-      const reflection = beam * (0.1 + 0.48 * highlight) * (1 - 0.25 * Math.abs(refraction));
-      let ink: WaterCell["ink"] = "moon";
-      let glyph = highlight > 0.56 ? "-" : ".";
-      let light = reflection;
-      if (traces[cell] > light) {
-        light = traces[cell];
-        ink = "water";
-        glyph = "-";
-      }
+      let ink: WaterCell["ink"] = "water";
+      let glyph = "-";
+      let light = traces[cell];
       const flash = contact[cell];
       if (flash >= 0.055) {
         glyph = "·";
         // Ripple ink reaches full cyan at half intensity.
         light = Math.max(0.055, flash * 0.5);
         ink = "ripple";
+      } else if (col >= beamStart && col < beamEnd) {
+        const refraction = Math.tanh(tilt[cell] * 1.8);
+        const reflectedCol = col + refraction * 1.15;
+        const swell = Math.sin(reflectedCol * 0.51 - time * 0.48 + row * 1.3);
+        const highlight = (0.5 + 0.5 * swell) ** 4;
+        const beam = Math.exp(-(((reflectedCol + 0.5 - beamCenter) / beamWidth) ** 2));
+        const reflection = beam * (0.1 + 0.48 * highlight) * (1 - 0.25 * Math.abs(refraction));
+        if (reflection >= light) {
+          light = reflection;
+          ink = "moon";
+          glyph = highlight > 0.56 ? "-" : ".";
+        }
       }
       if (light >= 0.055) cells.push({ col, row, glyph, light: clamp(light), ink });
     }

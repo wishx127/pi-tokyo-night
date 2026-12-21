@@ -10,41 +10,17 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import * as PiTui from "@earendil-works/pi-tui";
 import type { TUI } from "@earendil-works/pi-tui";
 import {
-  createConsoleLogBridge,
   createTokyoNightErrorSink,
-  flushConsoleLogWrites,
+  flushErrorLogWrites,
   getTokyoNightLogPath,
-  installConsoleLogBridge,
   TOKYO_NIGHT_LOG_MAX_BYTES,
-  type ConsoleLogBridge,
-} from "./console-bridge";
+} from "./error-log";
 import { TokyoConfigManager } from "./config";
 import { registerTokyoNightExtension } from "../extension";
-
-type ConsoleSpy = ReturnType<typeof vi.fn> & ((...args: any[]) => void);
-
-type FakeConsole = {
-  log: ConsoleSpy;
-  info: ConsoleSpy;
-  debug: ConsoleSpy;
-  trace: ConsoleSpy;
-  warn: ConsoleSpy;
-  error: ConsoleSpy;
-};
-
-function makeConsole(): FakeConsole {
-  return {
-    log: vi.fn() as ConsoleSpy,
-    info: vi.fn() as ConsoleSpy,
-    debug: vi.fn() as ConsoleSpy,
-    trace: vi.fn() as ConsoleSpy,
-    warn: vi.fn() as ConsoleSpy,
-    error: vi.fn() as ConsoleSpy,
-  };
-}
 
 function deferred() {
   let resolve!: () => void;
@@ -86,7 +62,11 @@ async function waitForTuiRender(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-describe("Tokyo Night TUI console bridge", () => {
+describe("Tokyo Night error log", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("uses the agent directory directly for its log file", () => {
     expect(getTokyoNightLogPath("/home/test/.pi/agent")).toBe(
       path.join("/home/test/.pi/agent", "pi-tokyo-night.log"),
@@ -104,7 +84,7 @@ describe("Tokyo Night TUI console bridge", () => {
 
     try {
       sink(new Error("rename failed"), "migrateLegacyTokyoConfig");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect(content).toContain(
@@ -116,144 +96,49 @@ describe("Tokyo Night TUI console bridge", () => {
     }
   });
 
-  it("captures warnings and errors in interactive mode without forwarding them", () => {
-    const target = makeConsole();
-    const originalLog = target.log;
-    const originalInfo = target.info;
-    const originalDebug = target.debug;
-    const originalTrace = target.trace;
-    const originalWarn = target.warn;
-    const originalError = target.error;
-    const appendLine = vi.fn();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/pi-tokyo-night.log",
-      appendLine,
-      now: () => new Date("2026-04-01T12:34:56.000Z"),
-    });
-
-    bridge.setInteractive(true);
-    target.log("log message");
-    target.info("info message");
-    target.debug("debug message");
-    target.trace("trace message");
-    target.warn("warning", new Error("boom"));
-    target.error("failure", { code: 7 });
-
-    expect(originalLog).not.toHaveBeenCalled();
-    expect(originalInfo).not.toHaveBeenCalled();
-    expect(originalDebug).not.toHaveBeenCalled();
-    expect(originalTrace).not.toHaveBeenCalled();
-    expect(originalWarn).not.toHaveBeenCalled();
-    expect(originalError).not.toHaveBeenCalled();
-    expect(appendLine).toHaveBeenCalledTimes(6);
-    expect(appendLine).toHaveBeenNthCalledWith(
-      1,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] LOG log message"),
-    );
-    expect(appendLine).toHaveBeenNthCalledWith(
-      2,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] INFO info message"),
-    );
-    expect(appendLine).toHaveBeenNthCalledWith(
-      3,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] DEBUG debug message"),
-    );
-    expect(appendLine).toHaveBeenNthCalledWith(
-      4,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] TRACE trace message"),
-    );
-    expect(appendLine).toHaveBeenNthCalledWith(
-      5,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] WARN warning Error: boom"),
-    );
-    expect(appendLine).toHaveBeenNthCalledWith(
-      6,
-      "/home/test/.pi/agent/pi-tokyo-night.log",
-      expect.stringContaining("[2026-04-01T12:34:56.000Z] ERROR failure { code: 7 }"),
-    );
-
-    bridge.dispose();
-  });
-
-  it("forwards console output again after leaving interactive mode", () => {
-    const target = makeConsole();
-    const originalWarn = target.warn;
-    const originalError = target.error;
-    const appendLine = vi.fn();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/pi-tokyo-night.log",
-      appendLine,
-    });
-
-    bridge.setInteractive(true);
-    target.warn("captured");
-    bridge.setInteractive(false);
-    target.warn("forwarded");
-    target.error("forwarded error");
-
-    expect(originalWarn).toHaveBeenCalledWith("forwarded");
-    expect(originalError).toHaveBeenCalledWith("forwarded error");
-    expect(appendLine).toHaveBeenCalledTimes(1);
-    bridge.dispose();
-  });
-
   it("creates the log directory and preserves asynchronous write order", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-"));
     const logPath = path.join(tempRoot, "agent", "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({
-      console: target,
+    const sink = createTokyoNightErrorSink({
       logFilePath: logPath,
       now: () => new Date("2026-04-01T12:34:56.000Z"),
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("first");
-      target.debug("second");
-      target.error("third");
-      await flushConsoleLogWrites();
+      sink("first", "test");
+      sink("second", "test");
+      sink("third", "test");
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
-      expect(content).toContain("[2026-04-01T12:34:56.000Z] INFO first");
-      expect(content).toContain("[2026-04-01T12:34:56.000Z] DEBUG second");
-      expect(content).toContain("[2026-04-01T12:34:56.000Z] ERROR third");
-      expect(content.indexOf("INFO first")).toBeLessThan(content.indexOf("DEBUG second"));
-      expect(content.indexOf("DEBUG second")).toBeLessThan(content.indexOf("ERROR third"));
+      expect(content).toBe(
+        ["first", "second", "third"]
+          .map((message) => `[2026-04-01T12:34:56.000Z] ERROR [pi-tokyo-night] test: ${message}\n`)
+          .join(""),
+      );
     } finally {
-      bridge.dispose();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("batches a console burst while preserving every entry in order", async () => {
+  it("batches an error burst while preserving every entry in order", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-batch-"));
     const logPath = path.join(tempRoot, "agent", "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const append = vi.spyOn(fs.promises, "appendFile");
     const inspect = vi.spyOn(fs.promises, "stat");
 
     try {
-      bridge.setInteractive(true);
-      for (let index = 0; index < 1_000; index++) target.info(`burst-${index}`);
-      await flushConsoleLogWrites();
+      for (let index = 0; index < 1_000; index++) sink(`burst-${index}`, "test");
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
-      expect(content.match(/INFO burst-\d+/g)).toEqual(
-        Array.from({ length: 1_000 }, (_, index) => `INFO burst-${index}`),
+      expect(content.match(/test: burst-\d+/g)).toEqual(
+        Array.from({ length: 1_000 }, (_, index) => `test: burst-${index}`),
       );
       expect(append.mock.calls.length).toBeLessThanOrEqual(3);
       expect(inspect.mock.calls.length).toBeLessThanOrEqual(3);
     } finally {
-      bridge.dispose();
       append.mockRestore();
       inspect.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
@@ -263,8 +148,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("flushes its call-time records without waiting for later writes", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-flush-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const firstStarted = deferred();
     const releaseFirst = deferred();
     const laterStarted = deferred();
@@ -282,11 +166,10 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("before-flush");
+      sink("before-flush", "test");
       await firstStarted.promise;
-      const earlyFlush = flushConsoleLogWrites();
-      target.info("after-flush");
+      const earlyFlush = flushErrorLogWrites();
+      sink("after-flush", "test");
       releaseFirst.resolve();
       await laterStarted.promise;
 
@@ -296,13 +179,12 @@ describe("Tokyo Night TUI console bridge", () => {
       ])).toBe(true);
       expect(await readFile(logPath, "utf8")).toContain("before-flush");
       releaseLater.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       expect(await readFile(logPath, "utf8")).toContain("after-flush");
     } finally {
       releaseFirst.resolve();
       releaseLater.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -311,8 +193,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("keeps later records outside a flush barrier before the scheduled batch starts", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-scheduled-flush-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const releaseLater = deferred();
     let laterStarted = false;
     const originalAppend = fs.promises.appendFile;
@@ -325,10 +206,9 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("before-scheduled-flush");
-      const earlyFlush = flushConsoleLogWrites();
-      target.info("after-scheduled-flush");
+      sink("before-scheduled-flush", "test");
+      const earlyFlush = flushErrorLogWrites();
+      sink("after-scheduled-flush", "test");
       await vi.waitFor(() => expect(laterStarted).toBe(true));
       expect(await Promise.race([
         earlyFlush.then(() => true),
@@ -336,11 +216,10 @@ describe("Tokyo Night TUI console bridge", () => {
       ])).toBe(true);
       expect(await readFile(logPath, "utf8")).toContain("before-scheduled-flush");
       releaseLater.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
     } finally {
       releaseLater.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -349,8 +228,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("shares the writer with an error sink loaded by a replacement module", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-reload-log-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const started = deferred();
     const release = deferred();
     const originalAppend = fs.promises.appendFile;
@@ -375,26 +253,24 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("old-module");
+      sink("old-module", "test");
       await started.promise;
       vi.resetModules();
-      const replacement = await import("./console-bridge");
-      const sink = replacement.createTokyoNightErrorSink({ logFilePath: logPath });
-      sink("replacement-module", "reload");
+      const replacement = await import("./error-log");
+      const replacementSink = replacement.createTokyoNightErrorSink({ logFilePath: logPath });
+      replacementSink("replacement-module", "reload");
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(append).toHaveBeenCalledTimes(1);
 
       release.resolve();
-      await replacement.flushConsoleLogWrites();
+      await replacement.flushErrorLogWrites();
       const content = await readFile(logPath, "utf8");
       expect(content).toContain("old-module");
       expect(content).toContain("replacement-module");
       expect(content.indexOf("old-module")).toBeLessThan(content.indexOf("replacement-module"));
     } finally {
       release.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       inspect.mockRestore();
       prepare.mockRestore();
@@ -405,25 +281,22 @@ describe("Tokyo Night TUI console bridge", () => {
   it("drops the oldest pending entries at the count limit and reports the exact total", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-count-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
 
     try {
-      bridge.setInteractive(true);
-      for (let index = 0; index < 3_000; index++) target.info(`bounded-${index}`);
-      await flushConsoleLogWrites();
+      for (let index = 0; index < 3_000; index++) sink(`bounded-${index}`, "test");
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect(content.includes("dropped 952 oldest pending log entries due to queue limit")).toBe(true);
-      expect(content.match(/INFO bounded-\d+/g)).toEqual(
-        Array.from({ length: 2_048 }, (_, index) => `INFO bounded-${index + 952}`),
+      expect(content.match(/test: bounded-\d+/g)).toEqual(
+        Array.from({ length: 2_048 }, (_, index) => `test: bounded-${index + 952}`),
       );
-      target.info("after-overload");
-      await flushConsoleLogWrites();
+      sink("after-overload", "test");
+      await flushErrorLogWrites();
       expect(await readFile(logPath, "utf8")).toContain("after-overload");
     } finally {
-      bridge.dispose();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
@@ -431,8 +304,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("bounds pending bytes during an in-flight write and keeps the newest large entries", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-pending-bytes-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const started = deferred();
     const release = deferred();
     const originalAppend = fs.promises.appendFile;
@@ -445,15 +317,14 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("in-flight-entry", "a".repeat(512 * 1024));
+      sink("a".repeat(512 * 1024), "in-flight-entry");
       await started.promise;
       for (const name of ["queued-oldest", "queued-middle", "queued-newest"]) {
-        target.info(name, "雨".repeat(130 * 1024));
+        sink("雨".repeat(130 * 1024), name);
       }
       expect(append).toHaveBeenCalledTimes(1);
       release.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect(content.includes("dropped 1 oldest pending log entries due to queue limit")).toBe(true);
@@ -464,8 +335,7 @@ describe("Tokyo Night TUI console bridge", () => {
       expect((await stat(logPath)).size).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
     } finally {
       release.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -474,8 +344,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("preserves new drop counts during a notice write and flushes dropped call-time records", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-drop-flush-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const releaseFirstNotice = deferred();
     const releaseSecondNotice = deferred();
     const releaseLaterEntries = deferred();
@@ -494,11 +363,10 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      for (let index = 0; index < 3_000; index++) target.info(`old-burst-${index}`);
+      for (let index = 0; index < 3_000; index++) sink(`old-burst-${index}`, "test");
       await vi.waitFor(() => expect(noticeWrites).toBe(1));
-      const earlyFlush = flushConsoleLogWrites();
-      for (let index = 0; index < 3_000; index++) target.info(`new-burst-${index}`);
+      const earlyFlush = flushErrorLogWrites();
+      for (let index = 0; index < 3_000; index++) sink(`new-burst-${index}`, "test");
       releaseFirstNotice.resolve();
       await vi.waitFor(() => expect(noticeWrites).toBe(2));
 
@@ -514,20 +382,19 @@ describe("Tokyo Night TUI console bridge", () => {
       ])).toBe(true);
 
       releaseLaterEntries.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       const content = await readFile(logPath, "utf8");
       expect(content.match(/dropped \d+ oldest pending log entries/g)).toEqual([
         "dropped 952 oldest pending log entries",
         "dropped 3000 oldest pending log entries",
       ]);
       expect(content).not.toContain("old-burst-");
-      expect(content.match(/INFO new-burst-\d+/g)).toHaveLength(2_048);
+      expect(content.match(/test: new-burst-\d+/g)).toHaveLength(2_048);
     } finally {
       releaseFirstNotice.resolve();
       releaseSecondNotice.resolve();
       releaseLaterEntries.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -536,8 +403,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("counts in-flight records against the entry limit", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-active-count-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const started = deferred();
     const release = deferred();
     const originalAppend = fs.promises.appendFile;
@@ -550,23 +416,21 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.info("active-record");
+      sink("active-record", "test");
       await started.promise;
-      for (let index = 0; index < 3_000; index++) target.info(`waiting-${index}`);
+      for (let index = 0; index < 3_000; index++) sink(`waiting-${index}`, "test");
       release.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect(content.includes("dropped 953 oldest pending log entries due to queue limit")).toBe(true);
       expect(content).toContain("active-record");
-      expect(content.match(/INFO waiting-\d+/g)).toEqual(
-        Array.from({ length: 2_047 }, (_, index) => `INFO waiting-${index + 953}`),
+      expect(content.match(/test: waiting-\d+/g)).toEqual(
+        Array.from({ length: 2_047 }, (_, index) => `test: waiting-${index + 953}`),
       );
     } finally {
       release.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -575,8 +439,7 @@ describe("Tokyo Night TUI console bridge", () => {
   it("bounds an oversized entry before its write and preserves subsequent batched entries", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-active-utf8-"));
     const logPath = path.join(tempRoot, "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const release = deferred();
     let activeBytes = 0;
     const originalAppend = fs.promises.appendFile;
@@ -589,17 +452,16 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      bridge.setInteractive(true);
-      target.error("oversized-active", "雨".repeat(400 * 1024));
+      sink("雨".repeat(400 * 1024), "oversized-active");
       await vi.waitFor(() => expect(activeBytes).toBeGreaterThan(0));
       expect(activeBytes).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
-      for (let index = 0; index < 5; index++) target.info(`after-large-${index}`);
+      for (let index = 0; index < 5; index++) sink(`after-large-${index}`, "test");
       release.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
-      expect(content.match(/INFO after-large-\d+/g)).toEqual(
-        Array.from({ length: 5 }, (_, index) => `INFO after-large-${index}`),
+      expect(content.match(/test: after-large-\d+/g)).toEqual(
+        Array.from({ length: 5 }, (_, index) => `test: after-large-${index}`),
       );
       expect(content.includes("log entry truncated")).toBe(true);
       expect(content.includes("�")).toBe(false);
@@ -607,23 +469,17 @@ describe("Tokyo Night TUI console bridge", () => {
       expect((await stat(logPath)).size).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
     } finally {
       release.resolve();
-      await flushConsoleLogWrites();
-      bridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("disables a failed file and keeps other default console and error sinks ordered", async () => {
+  it("disables a failed file and keeps other error sinks ordered", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-failed-queue-"));
     const failedPath = path.join(tempRoot, "failed.log");
     const healthyPath = path.join(tempRoot, "healthy.log");
-    const firstTarget = makeConsole();
-    const secondTarget = makeConsole();
-    const originalFirstError = firstTarget.error;
-    const originalSecondError = secondTarget.error;
-    const firstBridge = createConsoleLogBridge({ console: firstTarget, logFilePath: healthyPath });
-    const secondBridge = createConsoleLogBridge({ console: secondTarget, logFilePath: healthyPath });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const failed = createTokyoNightErrorSink({ logFilePath: failedPath });
     const healthy = createTokyoNightErrorSink({ logFilePath: healthyPath });
     const originalAppend = fs.promises.appendFile;
@@ -633,28 +489,23 @@ describe("Tokyo Night TUI console bridge", () => {
     });
 
     try {
-      firstBridge.setInteractive(true);
-      secondBridge.setInteractive(true);
       for (let index = 0; index < 5; index++) failed(`failed-${index}`, "queued");
-      firstTarget.info("healthy-first");
+      healthy("healthy-first", "direct");
       for (let index = 5; index < 10; index++) failed(`failed-${index}`, "queued");
       healthy("healthy-middle", "direct");
-      secondTarget.info("healthy-last");
-      await flushConsoleLogWrites();
+      healthy("healthy-last", "direct");
+      await flushErrorLogWrites();
       failed("after-disable", "queued");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const content = await readFile(healthyPath, "utf8");
       expect(content.match(/healthy-(first|middle|last)/g)).toEqual([
         "healthy-first", "healthy-middle", "healthy-last",
       ]);
       expect(append.mock.calls.filter((args) => args[0] === failedPath)).toHaveLength(1);
-      expect(originalFirstError).not.toHaveBeenCalled();
-      expect(originalSecondError).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
     } finally {
-      await flushConsoleLogWrites();
-      firstBridge.dispose();
-      secondBridge.dispose();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -668,7 +519,7 @@ describe("Tokyo Night TUI console bridge", () => {
         const sink = createTokyoNightErrorSink({ logFilePath: path.join(tempRoot, `${index}.log`) });
         sink(`many-files-${index}`, "bounded");
       }
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const notices = append.mock.calls
         .map((args) => String(args[1]))
@@ -684,7 +535,7 @@ describe("Tokyo Night TUI console bridge", () => {
         .every((content) => content.includes("dropped 1 oldest pending log entries"))).toBe(true);
       expect(append.mock.calls.filter((args) => String(args[1]).includes("ERROR"))).toHaveLength(2_048);
     } finally {
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -733,7 +584,7 @@ describe("Tokyo Night TUI console bridge", () => {
           }
         }
         releaseNotice.resolve();
-        await flushConsoleLogWrites();
+        await flushErrorLogWrites();
 
         const notices = outputs.filter((content) => content.includes("due to queue limit"));
         const reportedDrops = notices.reduce((total, content) =>
@@ -745,7 +596,7 @@ describe("Tokyo Night TUI console bridge", () => {
       } finally {
         releaseHeld.resolve();
         releaseNotice.resolve();
-        await flushConsoleLogWrites();
+        await flushErrorLogWrites();
         append.mockRestore();
         inspect.mockRestore();
         await rm(tempRoot, { recursive: true, force: true });
@@ -786,7 +637,7 @@ describe("Tokyo Night TUI console bridge", () => {
       createTokyoNightErrorSink({ logFilePath: heldPath })("held", "bounded");
       await heldStarted.promise;
       for (const filePath of failedPaths) createTokyoNightErrorSink({ logFilePath: filePath })("old", "bounded");
-      const earlyFlush = flushConsoleLogWrites();
+      const earlyFlush = flushErrorLogWrites();
       for (let index = 128; index < 5_128; index++) {
         createTokyoNightErrorSink({ logFilePath: path.join(tempRoot, `${index}.log`) })("newer-entry", "bounded");
       }
@@ -804,7 +655,7 @@ describe("Tokyo Night TUI console bridge", () => {
         new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
       ])).toBe(true);
       releaseLater.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       const notices = outputs.filter((content) => content.includes("due to queue limit"));
       expect(notices).toHaveLength(1);
@@ -814,7 +665,7 @@ describe("Tokyo Night TUI console bridge", () => {
       releaseHeld.resolve();
       releaseNotice.resolve();
       releaseLater.resolve();
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       append.mockRestore();
       inspect.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
@@ -833,23 +684,23 @@ describe("Tokyo Night TUI console bridge", () => {
     try {
       const first = createTokyoNightErrorSink({ logFilePath: firstPath });
       first("initial-failure", "bounded");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       for (let index = 0; index < 128; index++) {
         const sink = createTokyoNightErrorSink({ logFilePath: path.join(tempRoot, `${index}.log`) });
         sink("newer-failure", "bounded");
       }
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       first("retry-after-eviction", "bounded");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       expect(firstAttempts).toBe(2);
       expect(await readFile(firstPath, "utf8")).toContain("retry-after-eviction");
       const recentPath = path.join(tempRoot, "127.log");
       createTokyoNightErrorSink({ logFilePath: recentPath })("still-disabled", "bounded");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       expect(append.mock.calls.filter((args) => args[0] === recentPath)).toHaveLength(1);
     } finally {
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       append.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -865,15 +716,15 @@ describe("Tokyo Night TUI console bridge", () => {
         const sink = createTokyoNightErrorSink({ logFilePath: path.join(tempRoot, `${index}`, "log.txt") });
         sink("directory-entry", "bounded");
       }
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       await rm(firstDirectory, { recursive: true, force: true });
       createTokyoNightErrorSink({ logFilePath: firstPath })("recreated-directory", "bounded");
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
 
       expect(prepare.mock.calls.filter((args) => args[0] === firstDirectory)).toHaveLength(2);
       expect(await readFile(firstPath, "utf8")).toContain("recreated-directory");
     } finally {
-      await flushConsoleLogWrites();
+      await flushErrorLogWrites();
       prepare.mockRestore();
       await rm(tempRoot, { recursive: true, force: true });
     }
@@ -882,18 +733,16 @@ describe("Tokyo Night TUI console bridge", () => {
   it("caps the log at 1 MiB and retains recent entries after discarding the oldest half", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-cap-"));
     const logPath = path.join(tempRoot, "agent", "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
     const payload = "x".repeat(300 * 1024);
 
     try {
-      bridge.setInteractive(true);
-      target.info("oldest-entry", payload);
-      target.info("second-entry", payload);
-      await flushConsoleLogWrites();
-      target.info("third-entry", payload);
-      target.info("newest-entry", payload);
-      await flushConsoleLogWrites();
+      sink(payload, "oldest-entry");
+      sink(payload, "second-entry");
+      await flushErrorLogWrites();
+      sink(payload, "third-entry");
+      sink(payload, "newest-entry");
+      await flushErrorLogWrites();
 
       const fileStats = await stat(logPath);
       const content = await readFile(logPath, "utf8");
@@ -902,7 +751,6 @@ describe("Tokyo Night TUI console bridge", () => {
       expect(content).toContain("newest-entry");
       expect(content).toContain("discarded oldest log entries");
     } finally {
-      bridge.dispose();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
@@ -910,13 +758,11 @@ describe("Tokyo Night TUI console bridge", () => {
   it("truncates one oversized UTF-8 entry without exceeding the cap", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-utf8-"));
     const logPath = path.join(tempRoot, "agent", "pi-tokyo-night.log");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
 
     try {
-      bridge.setInteractive(true);
-      target.error("oversized-entry", "雨".repeat(400 * 1024));
-      await flushConsoleLogWrites();
+      sink("雨".repeat(400 * 1024), "oversized-entry");
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect((await stat(logPath)).size).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
@@ -924,7 +770,6 @@ describe("Tokyo Night TUI console bridge", () => {
       expect(content).toContain("log entry truncated");
       expect(content).not.toContain("�");
     } finally {
-      bridge.dispose();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
@@ -938,36 +783,28 @@ describe("Tokyo Night TUI console bridge", () => {
     const discarded = `${"d".repeat(TOKYO_NIGHT_LOG_MAX_BYTES - retainedBytes - 1)}\n`;
     await mkdir(path.dirname(logPath), { recursive: true });
     await writeFile(logPath, `${discarded}${retained}`, "utf8");
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({ console: target, logFilePath: logPath });
+    const sink = createTokyoNightErrorSink({ logFilePath: logPath });
 
     try {
-      bridge.setInteractive(true);
-      target.info("new-entry");
-      await flushConsoleLogWrites();
+      sink("new-entry", "test");
+      await flushErrorLogWrites();
 
       const content = await readFile(logPath, "utf8");
       expect(content).toContain("recent-boundary-entry");
       expect(content).toContain("new-entry");
       expect((await stat(logPath)).size).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
     } finally {
-      bridge.dispose();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("keeps the real TUI redraw free of intercepted console payloads", async () => {
+  it("keeps Tokyo Night errors off the real TUI during redraws", async () => {
     const terminal = makeTerminal();
-    const target = makeConsole();
-    const rawError = vi.fn((...args: unknown[]) => {
+    const rawError = vi.spyOn(console, "error").mockImplementation((...args) => {
       terminal.write(args.map(String).join(" "));
     });
-    target.error = rawError as ConsoleSpy;
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: path.join(os.tmpdir(), "pi-tokyo-night-tui-test.log"),
-      appendLine: vi.fn(),
-    });
+    const appendLine = vi.fn();
+    const sink = createTokyoNightErrorSink({ appendLine });
     if (!RuntimeTui) throw new Error("Pi TUI runtime constructor is unavailable");
     const tui = new RuntimeTui(terminal, false);
     const component = {
@@ -977,112 +814,52 @@ describe("Tokyo Night TUI console bridge", () => {
     tui.addChild(component);
 
     try {
-      bridge.setInteractive(true);
       tui.start();
       await waitForTuiRender();
       const redrawsBeforeError = tui.fullRedraws;
 
-      target.error("synthetic TUI failure");
+      sink("synthetic TUI failure", "render");
       tui.requestRender(true);
       await waitForTuiRender();
 
+      expect(appendLine).toHaveBeenCalledOnce();
       expect(rawError).not.toHaveBeenCalled();
       expect(terminal.writes.join("\n")).not.toContain("synthetic TUI failure");
       expect(component.render).toHaveBeenCalled();
       expect(tui.fullRedraws).toBeGreaterThan(redrawsBeforeError);
     } finally {
       tui.stop();
-      bridge.dispose();
     }
   });
 
+  it("keeps the error message if a custom inspector throws", () => {
+    const appendLine = vi.fn();
+    const sink = createTokyoNightErrorSink({ appendLine });
+    const failure = Object.assign(new Error("failed to render"), {
+      [inspect.custom]() { throw new Error("cannot inspect"); },
+    });
+    sink(failure, "render");
+    expect(appendLine).toHaveBeenCalledWith(
+      expect.any(String), expect.stringContaining("render: Error: failed to render"),
+    );
+  });
+
   it("does not write a failed log sink back to the terminal", () => {
-    const target = makeConsole();
-    const originalError = target.error;
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/pi-tokyo-night.log",
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sink = createTokyoNightErrorSink({
       appendLine: () => {
         throw new Error("disk full");
       },
     });
 
-    bridge.setInteractive(true);
-    target.error("must stay off the TUI");
-
-    expect(originalError).not.toHaveBeenCalled();
-    bridge.dispose();
-  });
-
-  it("does not overwrite a newer console patch during disposal", () => {
-    const target = makeConsole();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/pi-tokyo-night.log",
-    });
-    const newerError = vi.fn();
-    target.error = newerError as ConsoleSpy;
-
-    bridge.dispose();
-
-    expect(target.error).toBe(newerError);
-  });
-
-  it("deduplicates process-wide installation and releases it on dispose", () => {
-    const target = makeConsole();
-    const firstAppend = vi.fn();
-    const secondAppend = vi.fn();
-    const first = installConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/first.log",
-      appendLine: firstAppend,
-    });
-    const second = installConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/second.log",
-      appendLine: secondAppend,
-    });
-
-    expect(second).not.toBe(first);
-    second.setInteractive(true);
-    target.warn("one wrapper");
-    expect(firstAppend).toHaveBeenCalledTimes(1);
-    expect(secondAppend).not.toHaveBeenCalled();
-
-    // A stale runtime must not deactivate the current global wrapper.
-    first.setInteractive(false);
-    target.warn("still current");
-    expect(firstAppend).toHaveBeenCalledTimes(2);
-
-    // A stale runtime must not tear down the current global wrapper.
-    first.dispose();
-    second.setInteractive(true);
-    target.warn("still one wrapper");
-    expect(firstAppend).toHaveBeenCalledTimes(3);
-
-    second.dispose();
-
-    const replacementAppend = vi.fn();
-    const replacement = installConsoleLogBridge({
-      console: target,
-      logFilePath: "/home/test/.pi/agent/replacement.log",
-      appendLine: replacementAppend,
-    });
-    replacement.setInteractive(true);
-    target.warn("replacement wrapper");
-    expect(replacementAppend).toHaveBeenCalledTimes(1);
-    replacement.dispose();
+    sink("must stay off the TUI", "render");
+    expect(consoleError).not.toHaveBeenCalled();
   });
 });
 
 type SessionMode = "tui" | "rpc" | "json" | "print";
-type IntegrationFixture = ReturnType<typeof makeIntegrationFixture>;
 
-function makeIntegrationFixture(
-  mode: SessionMode,
-  bridge: ConsoleLogBridge,
-  compatibility?: { version: string; supported: boolean; minimum: "0.80.5" },
-) {
+function makeIntegrationFixture(mode: SessionMode) {
   const handlers = new Map<string, Array<(...args: any[]) => unknown>>();
   const ui = {
     setWidget: vi.fn(),
@@ -1128,15 +905,12 @@ function makeIntegrationFixture(
     exec: vi.fn(async () => ({ code: 0, stdout: "", stderr: "" })),
   } as any;
 
-  const installBridge = vi.fn(() => bridge);
-  registerTokyoNightExtension(pi, {
-    installConsoleLogBridge: installBridge,
-    compatibility,
-  });
+  const errorSink = vi.fn();
+  registerTokyoNightExtension(pi, { errorSink });
 
   return {
     ctx,
-    installBridge,
+    errorSink,
     async emit(event: string, ...args: any[]) {
       for (const handler of handlers.get(event) ?? []) {
         await handler(...args);
@@ -1145,11 +919,7 @@ function makeIntegrationFixture(
   };
 }
 
-async function shutdownIntegrationFixture(fixture: IntegrationFixture): Promise<void> {
-  await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
-}
-
-describe("Tokyo Night console bridge session integration", () => {
+describe("Tokyo Night session logging", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.spyOn(TokyoConfigManager.prototype, "read").mockImplementation(async () => {});
@@ -1160,147 +930,26 @@ describe("Tokyo Night console bridge session integration", () => {
     vi.restoreAllMocks();
   });
 
-  it("does not patch console before a session starts", async () => {
-    const bridge = { setInteractive: vi.fn(), dispose: vi.fn() } as any;
-    const fixture = makeIntegrationFixture("tui", bridge);
-
-    expect(fixture.installBridge).not.toHaveBeenCalled();
-
-    await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
-    expect(fixture.installBridge).toHaveBeenCalledOnce();
-    await shutdownIntegrationFixture(fixture);
-  });
-
   it.each(["tui", "rpc", "json", "print"] as const)(
-    "sets the bridge mode correctly for %s sessions",
+    "leaves other extensions' console output alone during %s sessions",
     async (mode) => {
-      const bridge = { setInteractive: vi.fn(), dispose: vi.fn() } as any;
-      const fixture = makeIntegrationFixture(mode, bridge);
-
-      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
-
-      if (mode === "tui") {
-        expect(fixture.installBridge).toHaveBeenCalledOnce();
-        expect(bridge.setInteractive).toHaveBeenCalledWith(true);
-      } else {
-        expect(fixture.installBridge).not.toHaveBeenCalled();
-        expect(bridge.setInteractive).not.toHaveBeenCalled();
+      const methods = ["log", "info", "debug", "trace", "warn", "error"] as const;
+      const spies = methods.map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
+      const fixture = makeIntegrationFixture(mode);
+      try {
+        await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+        for (const [index, method] of methods.entries()) {
+          expect(console[method]).toBe(spies[index]);
+          console[method]("another extension");
+          expect(spies[index]).toHaveBeenCalledWith("another extension");
+        }
+        expect(fixture.errorSink).not.toHaveBeenCalled();
+      } finally {
+        await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
       }
-      await shutdownIntegrationFixture(fixture);
-      expect(bridge.dispose).toHaveBeenCalledTimes(mode === "tui" ? 1 : 0);
+      for (const [index, method] of methods.entries()) {
+        expect(console[method]).toBe(spies[index]);
+      }
     },
   );
-
-  it("disposes the bridge when an unsupported session creates no UI state", async () => {
-    const bridge = { setInteractive: vi.fn(), dispose: vi.fn() } as any;
-    const fixture = makeIntegrationFixture(
-      "tui",
-      bridge,
-      { version: "0.80.4", supported: false, minimum: "0.80.5" },
-    );
-
-    await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
-    await shutdownIntegrationFixture(fixture);
-
-    expect(bridge.dispose).toHaveBeenCalledOnce();
-  });
-
-  it("does not let a late old shutdown release the current session bridge", async () => {
-    const target = makeConsole();
-    const originalError = target.error;
-    const appendLine = vi.fn();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/tmp/pi-tokyo-night-late-shutdown.log",
-      appendLine,
-    });
-    const fixture = makeIntegrationFixture("tui", bridge);
-    const firstCtx = fixture.ctx;
-    const secondCtx = {
-      ...fixture.ctx,
-      sessionManager: {
-        ...fixture.ctx.sessionManager,
-        getSessionId: () => "session-tui-replacement",
-        getSessionFile: () => "/sessions/session-tui-replacement.jsonl",
-      },
-    };
-
-    await fixture.emit("session_start", { reason: "startup" }, firstCtx);
-    await fixture.emit("session_start", { reason: "resume" }, secondCtx);
-    await fixture.emit("session_shutdown", { reason: "resume" }, firstCtx);
-    target.error("current session remains protected");
-
-    expect(appendLine).toHaveBeenCalledOnce();
-    expect(originalError).not.toHaveBeenCalled();
-
-    await fixture.emit("session_shutdown", { reason: "quit" }, secondCtx);
-    target.error("after current shutdown");
-    expect(originalError).toHaveBeenCalledWith("after current shutdown");
-  });
-
-  it("keeps an unsupported replacement session protected from a late old shutdown", async () => {
-    const target = makeConsole();
-    const originalError = target.error;
-    const appendLine = vi.fn();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/tmp/pi-tokyo-night-unsupported-replacement.log",
-      appendLine,
-    });
-    const fixture = makeIntegrationFixture(
-      "tui",
-      bridge,
-      { version: "0.80.4", supported: false, minimum: "0.80.5" },
-    );
-    const firstCtx = fixture.ctx;
-    const secondCtx = {
-      ...fixture.ctx,
-      sessionManager: {
-        ...fixture.ctx.sessionManager,
-        getSessionId: () => "unsupported-replacement",
-        getSessionFile: () => "/sessions/unsupported-replacement.jsonl",
-      },
-    };
-
-    await fixture.emit("session_start", { reason: "startup" }, firstCtx);
-    await fixture.emit("session_start", { reason: "resume" }, secondCtx);
-    await fixture.emit("session_shutdown", { reason: "resume" }, firstCtx);
-    target.error("unsupported replacement remains protected");
-
-    expect(appendLine).toHaveBeenCalledOnce();
-    expect(originalError).not.toHaveBeenCalled();
-
-    await fixture.emit("session_shutdown", { reason: "quit" }, secondCtx);
-    target.error("after unsupported replacement shutdown");
-    expect(originalError).toHaveBeenCalledWith(
-      "after unsupported replacement shutdown",
-    );
-  });
-
-  it("restores console output when the TUI session shuts down", async () => {
-    const target = {
-      log: vi.fn(),
-      info: vi.fn(),
-      debug: vi.fn(),
-      trace: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-    } as any;
-    const originalError = target.error;
-    const appendLine = vi.fn();
-    const bridge = createConsoleLogBridge({
-      console: target,
-      logFilePath: "/tmp/pi-tokyo-night-integration.log",
-      appendLine,
-    });
-    const tui = makeIntegrationFixture("tui", bridge);
-
-    await tui.emit("session_start", { reason: "startup" }, tui.ctx);
-    target.error("during session");
-    await shutdownIntegrationFixture(tui);
-    target.error("after shutdown");
-
-    expect(appendLine).toHaveBeenCalledTimes(1);
-    expect(originalError).toHaveBeenCalledWith("after shutdown");
-  });
 });

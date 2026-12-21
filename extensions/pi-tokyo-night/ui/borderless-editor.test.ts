@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomEditor, type KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import * as errors from "../core/errors";
 import { buildStatusWidgetLines } from "../extension";
 import { renderRainPanelLines } from "../rain/rain-panel";
 import { BorderlessEditor } from "./borderless-editor";
@@ -9,7 +10,15 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 
 const EditorProto = Object.getPrototypeOf(CustomEditor.prototype) as {
   render(width: number): string[];
+  handleMouse(event: ReturnType<typeof mouseEvent>): unknown;
 };
+
+function mouseEvent(x: number, y: number, width: number, height: number, type: "click" | "drag" = "click") {
+  return {
+    type, button: "left", x, y, width, height, screenX: x, screenY: y + 10,
+    shift: false, ctrl: false, alt: false,
+  } as const;
+}
 
 const frameAnsi = "\x1b[38;2;61;53;119m";
 const palette = createTokyoNightPalette({
@@ -48,8 +57,54 @@ function makeEditor(
     },
     { paddingX },
   );
-  return { editor, config, tui };
+  return { editor: editor as BorderlessEditor & typeof EditorProto, config, tui };
 }
+
+describe.skipIf(!EditorProto.handleMouse)("BorderlessEditor mouse input", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    // panel, frame, width, padding, click column and row
+    [false, true, 40, 0, 6, 1],
+    [true, true, 40, 1, 7, 0],
+    [false, false, 40, 0, 5, 0],
+    [true, true, 8, 0, 3, 0],
+  ] as const)("maps wide text with panel=%s frame=%s width=%i padding=%i", (panel, frame, width, padding, x, y) => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(panel, frame, tui, undefined, padding);
+    editor.setText("你abc\ndef");
+    const lines = editor.render(width);
+    const event = mouseEvent(x, y, width, lines.length);
+
+    expect(editor.handleMouse(event)).toMatchObject({ handled: true, focus: true });
+    expect(editor.getCursor()).toEqual({ line: 0, col: 1 });
+    expect(editor.handleMouse({ ...event, type: "drag" })).toBeUndefined();
+  });
+
+  it("tracks wrapping after a resize and excludes fullscreen status and frame cells", () => {
+    const tui = { requestRender: vi.fn(), mode: "fullscreen" as const, terminal: { rows: 24 } };
+    const { editor } = makeEditor(false, true, tui, () => ["status", "bottom"]);
+    editor.setText("abcdefgh");
+    editor.render(40);
+    const lines = editor.render(8);
+    editor.handleMouse(mouseEvent(2, 2, 8, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 0, col: 6 });
+    for (const [x, y] of [[0, 1], [7, 1], [3, 0], [3, 3]]) {
+      expect(editor.handleMouse(mouseEvent(x, y, 8, lines.length))).toBeUndefined();
+    }
+    expect(editor.getCursor()).toEqual({ line: 0, col: 6 });
+  });
+
+  it("restores both removed Pi borders for autocomplete without changing screen coordinates", () => {
+    vi.spyOn(EditorProto, "render").mockReturnValue(["", "input", "", "item1", "item2"]);
+    const nativeMouse = vi.spyOn(EditorProto, "handleMouse").mockReturnValue({ handled: true });
+    const { editor } = makeEditor(true, true);
+    const lines = editor.render(40);
+    const event = mouseEvent(6, 1, 40, lines.length);
+    editor.handleMouse(event);
+    expect(nativeMouse).toHaveBeenCalledWith({ ...event, x: 2, y: 3, width: 35, height: 5 });
+  });
+});
 
 describe("BorderlessEditor public composition", () => {
   beforeEach(() => {
@@ -180,7 +235,7 @@ describe("BorderlessEditor public composition", () => {
     [false, 0, 5], [false, 1, 6],
   ] as const)("keeps wide text in narrow editors (frame=%s, padding=%i, width=%i)", (frame, padding, width) => {
     vi.mocked(EditorProto.render).mockRestore();
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
     const { editor } = makeEditor(true, frame, tui, undefined, padding);
     editor.setText("你好世界");
@@ -195,7 +250,7 @@ describe("BorderlessEditor public composition", () => {
 
   it("bounds wide text even when no full grapheme fits", () => {
     vi.mocked(EditorProto.render).mockRestore();
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
     for (const frame of [true, false]) {
       const { editor } = makeEditor(true, frame, tui);
@@ -253,8 +308,10 @@ describe("BorderlessEditor public composition", () => {
   });
 
   it("keeps fullscreen dock rows framed when status rendering fails", () => {
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    const failure = new Error("status failure");
     const renderFullscreenStatus = vi.fn(() => {
-      throw new Error("status failure");
+      throw failure;
     });
     const { editor } = makeEditor(
       true,
@@ -265,6 +322,7 @@ describe("BorderlessEditor public composition", () => {
 
     const lines = editor.render(40);
 
+    expect(error).toHaveBeenCalledWith(failure, "BorderlessEditor fullscreen status render");
     expect(lines).toHaveLength(4);
     expect(lines).not.toContain("");
     expect(lines.slice(0, -1).every((line) => line.includes("│"))).toBe(true);
