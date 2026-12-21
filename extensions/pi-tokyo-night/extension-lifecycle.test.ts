@@ -2026,6 +2026,157 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", {}, fixture.ctx);
   });
 
+  async function openGitSetting(fixture: ReturnType<typeof makeFixture>) {
+    const studio = fixture.command.handler("", fixture.ctx);
+    await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+    const input = (key: string) => fixture.customComponent.handleInput(key);
+    input("\t");
+    for (let i = 0; i < 3; i++) input("\x1b[B");
+    expect(fixture.customComponent.render(80).join("")).toContain("❯ Git Branch");
+    return {
+      toggle: () => input("\r"),
+      close: () => { input("\x1b"); return studio; },
+    };
+  }
+
+  it("only observes the Pi branch while Git is visible and resyncs on every enable", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.setStatusModule("git", false);
+      this.set("panel", false);
+    });
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const tui = { requestRender: vi.fn() };
+    const status = fixture.widgets.get("tokyo-status")(tui, theme);
+    const listeners = new Set<() => void>();
+    const getGitBranch = vi.fn(() => "first-branch");
+    const onBranchChange = vi.fn((listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    });
+    const footer = fixture.footerFactory(tui, theme, { getGitBranch, onBranchChange });
+    try {
+      expect(status.render(160).join("")).not.toContain("first-branch");
+      expect(getGitBranch).not.toHaveBeenCalled();
+      expect(onBranchChange).not.toHaveBeenCalled();
+      const setting = await openGitSetting(fixture);
+      setting.toggle();
+      expect(status.render(160).join("")).toContain("first-branch");
+      expect(listeners.size).toBe(1);
+      const stale = [...listeners][0]!;
+      setting.toggle();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(listeners.size).toBe(0);
+      tui.requestRender.mockClear();
+      getGitBranch.mockReturnValue("second-branch");
+      stale();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(getGitBranch).toHaveBeenCalledOnce();
+      expect(tui.requestRender).not.toHaveBeenCalled();
+      setting.toggle();
+      expect(status.render(160).join("")).toContain("second-branch");
+      expect(listeners.size).toBe(1);
+      stale();
+      expect(getGitBranch).toHaveBeenCalledTimes(2);
+      getGitBranch.mockReturnValue("third-branch");
+      for (const listener of listeners) listener();
+      expect(status.render(160).join("")).toContain("third-branch");
+      expect(fixture.pi.exec).not.toHaveBeenCalled();
+      await setting.close();
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+      footer.dispose();
+    }
+    expect(listeners.size).toBe(0);
+  });
+
+  it("ignores retired footer instances even when Pi reuses the branch provider", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("panel", false);
+    });
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const tui = { requestRender: vi.fn() };
+    fixture.widgets.get("tokyo-status")(tui, theme);
+    const stop = vi.fn();
+    const data = { getGitBranch: () => "main", onBranchChange: vi.fn(() => stop) };
+    const mount = fixture.footerFactory;
+    const old = mount(tui, theme, data);
+    const current = mount(tui, theme, data);
+    try {
+      await vi.advanceTimersByTimeAsync(250);
+      tui.requestRender.mockClear();
+      old.dispose();
+      old.invalidate();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(tui.requestRender).not.toHaveBeenCalled();
+      current.invalidate();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(tui.requestRender).toHaveBeenCalled();
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+    mount(tui, theme, data).dispose();
+    expect(data.onBranchChange).toHaveBeenCalledTimes(2);
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a replacement footer alone if Git is hidden and then restored", async () => {
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const tui = { requestRender: vi.fn() };
+    const status = fixture.widgets.get("tokyo-status")(tui, theme);
+    const stop = vi.fn();
+    const onBranchChange = vi.fn(() => stop);
+    const footer = fixture.footerFactory(tui, theme, { getGitBranch: () => "old", onBranchChange });
+    const setting = await openGitSetting(fixture);
+    setting.toggle();
+    expect(stop).toHaveBeenCalledOnce();
+    footer.dispose();
+    fixture.ui.setFooter.mockClear();
+    setting.toggle();
+    status.render(160);
+    await Promise.resolve();
+    expect(status.render(160).join("")).toContain("main");
+    expect(onBranchChange).toHaveBeenCalledOnce();
+    await setting.close();
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
+    expect(fixture.ui.setFooter).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("aborts hidden fallback Git reads and ignores a late result after Git is enabled again", async () => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    let finish!: (result: { code: number; stdout: string }) => void;
+    fixture.pi.exec.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const status = fixture.widgets.get("tokyo-status")({ requestRender: vi.fn() }, theme);
+    try {
+      status.render(160);
+      const signal = fixture.pi.exec.mock.calls[0][2].signal;
+      const setting = await openGitSetting(fixture);
+      setting.toggle();
+      expect(signal.aborted).toBe(true);
+      status.render(160);
+      expect(fixture.pi.exec).toHaveBeenCalledOnce();
+      setting.toggle();
+      status.render(160);
+      await Promise.resolve();
+      expect(status.render(160).join("")).toContain("main");
+      finish({ code: 0, stdout: "outdated" });
+      await Promise.resolve();
+      expect(status.render(160).join("")).not.toContain("outdated");
+      expect(fixture.pi.exec).toHaveBeenCalledTimes(2);
+      await setting.close();
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
   it("updates the path and fallback Git branch immediately when cwd changes", async () => {
     vi.useFakeTimers();
     const fixture = makeFixture();

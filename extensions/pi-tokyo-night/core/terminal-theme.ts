@@ -86,6 +86,17 @@ function rgbLuminance({ r, g, b }: RgbColor): number {
   return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }
 
+/** Older Pi themes expose ANSI backgrounds but no resolved appearance. */
+export function fixedBackgroundLuminance(ansi: string): number | undefined {
+  const rgb = /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(ansi);
+  const index = Number(/\x1b\[48;5;(\d+)m/.exec(ansi)?.[1]);
+  // The first 16 colors and the default background depend on the terminal.
+  const color = rgb
+    ? { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]) }
+    : index >= 16 && index <= 255 ? ansiColor(index) : undefined;
+  return color && rgbLuminance(color);
+}
+
 /** Detect the terminal's current light/dark preference through public TUI APIs. */
 export async function detectTerminalTheme(
   target: TerminalThemeQueryTarget,

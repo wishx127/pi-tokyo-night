@@ -1,4 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { fixedBackgroundLuminance } from "../core/terminal-theme";
 import {
   bgRgb,
   fgRgb,
@@ -133,6 +134,28 @@ function renderChromeTransition(
   return `${background}${foreground}${text}${RESET_BG}${RESET_FG}`;
 }
 
+function themeBackgroundAnsi(theme: Theme): string {
+  try {
+    if (theme.getBgAnsi) return theme.getBgAnsi("userMessageBg");
+  } catch {
+    // Some legacy themes only expose the background through styled text.
+  }
+  try {
+    return theme.bg?.("userMessageBg", "") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function isLightSurface(theme: Theme, background: () => string): boolean {
+  const appearance = (theme as Theme & { appearance?: string }).appearance;
+  if (appearance === "dark" || appearance === "light") return appearance === "light";
+  const luminance = fixedBackgroundLuminance(background());
+  // The two Working base colors have equal contrast at approximately 0.24.
+  if (luminance !== undefined) return luminance >= 0.24;
+  return /(?:^|[-_.\s])light(?:$|[-_.\s])/i.test(theme.name ?? "");
+}
+
 /**
  * Resolve surface accents through the active Theme while keeping Tokyo Night's
  * status and frame chrome independent from generic content-surface tokens.
@@ -140,8 +163,11 @@ function renderChromeTransition(
 export function createTokyoNightPalette(
   theme: Theme,
 ): TokyoNightThemePalette {
-  const lightSurface = (theme as Theme & { appearance?: string }).appearance === "light" || theme.name?.includes("light");
-  const workingColors = lightSurface
+  let backgroundAnsi: string | undefined;
+  let light: boolean | undefined;
+  const background = () => backgroundAnsi ??= themeBackgroundAnsi(theme);
+  const lightSurface = () => light ??= isLightSurface(theme, background);
+  const workingColors = () => lightSurface()
     ? WORKING_TEXT_COLORS.light
     : WORKING_TEXT_COLORS.dark;
   const rainTokens = {
@@ -156,12 +182,12 @@ export function createTokyoNightPalette(
   let rainBackground: RgbColor | undefined = theme.name === "tokyo-night-light" ? [225, 226, 231]
     : theme.name === "tokyo-night-dark" ? [26, 27, 38]
       : undefined;
-  const surfaceBackground = (): RgbColor => rainBackground ??= rgbFromAnsi(theme.bg?.("userMessageBg", "") ?? "") ??
-    (lightSurface ? [225, 226, 231] : [26, 27, 38]);
+  const surfaceBackground = (): RgbColor => rainBackground ??= rgbFromAnsi(background()) ??
+    (lightSurface() ? [225, 226, 231] : [26, 27, 38]);
   const surfaceRgb = (role: keyof typeof rainTokens, level: number): RgbColor | undefined => {
     const foreground = rgbFromAnsi(theme.fg(rainTokens[role], ""));
     if (!foreground) return undefined;
-    return interpolateRgb(surfaceBackground(), foreground, level * (role === "water" ? lightSurface ? 1.2 : 1.5 : 1));
+    return interpolateRgb(surfaceBackground(), foreground, level * (role === "water" ? lightSurface() ? 1.2 : 1.5 : 1));
   };
   const surfaceLevel = (intensity: number) => Math.round((Number.isFinite(intensity) ? Math.max(0, Math.min(1, intensity)) : 0) * 32) / 32;
 
@@ -197,10 +223,10 @@ export function createTokyoNightPalette(
     },
     fg: (role, text) => {
       if (role === "workingText") {
-        return renderRgbForeground(workingColors.base, text);
+        return renderRgbForeground(workingColors().base, text);
       }
       if (role === "workingTextShimmer") {
-        return renderRgbForeground(workingColors.shimmer, text);
+        return renderRgbForeground(workingColors().shimmer, text);
       }
 
       const staticColor = STATIC_FOREGROUND_COLORS[role];
@@ -212,11 +238,10 @@ export function createTokyoNightPalette(
       }
       return text;
     },
-    workingPulse: (text, intensity) =>
-      renderRgbForeground(
-        interpolateRgb(workingColors.base, workingColors.shimmer, intensity),
-        text,
-      ),
+    workingPulse: (text, intensity) => {
+      const { base, shimmer } = workingColors();
+      return renderRgbForeground(interpolateRgb(base, shimmer, intensity), text);
+    },
     bg: (role, text) =>
       renderRgbBackground(STATIC_BACKGROUND_COLORS[role], text),
     transition: renderChromeTransition,

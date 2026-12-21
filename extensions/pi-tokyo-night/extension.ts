@@ -73,9 +73,8 @@ export type TokyoNightMode = "tui" | "rpc" | "json" | "print";
 type BranchState = {
   cachedBranch: string;
   cacheTime: number;
-  pending: boolean;
-  requestToken: number;
-  requestController: AbortController | undefined;
+  requestController?: AbortController;
+  unsubscribe?: () => void;
 };
 
 type WorkingPhase = "waiting" | "thinking" | "streaming";
@@ -101,8 +100,7 @@ type SessionUIResources = {
   rainManager: RainAnimationManager | null;
   statusTui: TUI | null;
   renderFullscreenStatus: ((width: number) => string[]) | null;
-  footerOwned: boolean;
-  footerSubscription: { dispose(): void } | null;
+  footer: { data: ReadonlyFooterDataProvider } | null;
 };
 
 type SessionState = {
@@ -114,7 +112,6 @@ type SessionState = {
   cwd: string;
   identityKey: string;
   disposed: boolean;
-  footerData: ReadonlyFooterDataProvider | null;
   branch: BranchState;
   resources: SessionUIResources;
   refreshScheduler: RefreshScheduler | undefined;
@@ -636,61 +633,62 @@ export function registerTokyoNightExtension(
     return true;
   };
 
-  const abortBranch = (branch: BranchState): void => {
-    branch.requestController?.abort();
-    branch.requestController = undefined;
+  const resetBranch = (session: SessionState): void => {
+    // Retire callbacks before releasing the watcher or an in-flight Git lookup.
+    const old = session.branch;
+    session.branch = { cachedBranch: "", cacheTime: 0 };
+    old.requestController?.abort();
+    try { old.unsubscribe?.(); }
+    catch (error) { handleExtensionError(error, "footer branch unsubscribe"); }
   };
-  const syncFooterBranch = (session: SessionState, footerData: ReadonlyFooterDataProvider): void => {
-    if (!isCurrent(session)) return;
-    abortBranch(session.branch);
-    session.branch.pending = false;
-    session.branch.cacheTime = Date.now();
-    try {
-      const branch = footerData.getGitBranch() ?? "";
-      if (branch !== session.branch.cachedBranch) {
-        session.branch.cachedBranch = branch;
-        requestStatusRenderFor(session);
+  const watchFooterBranch = (session: SessionState): void => {
+    resetBranch(session);
+    const { branch } = session;
+    const footerData = session.resources.footer?.data;
+    if (!footerData || !configManager.get().statusModules.git) return;
+    const sync = () => {
+      if (!isCurrent(session) || session.branch !== branch) return;
+      try {
+        const name = footerData.getGitBranch() ?? "";
+        if (name !== branch.cachedBranch) {
+          branch.cachedBranch = name;
+          requestStatusRenderFor(session);
+        }
+      } catch (error) {
+        if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer git branch");
       }
-    } catch (error) {
-      if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer git branch");
-    }
+    };
+    sync();
+    branch.unsubscribe = footerData.onBranchChange(sync);
   };
   const updateBranch = async (session: SessionState): Promise<void> => {
-    if (!isCurrent(session) || session.footerData) return;
+    if (!isCurrent(session) || session.resources.footer) return;
     const currentCwd = session.context.cwd;
     if (session.cwd !== currentCwd) {
       session.cwd = currentCwd;
-      abortBranch(session.branch);
-      session.branch.pending = false;
-      session.branch.cachedBranch = "";
-      session.branch.cacheTime = 0;
-      session.branch.requestToken += 1;
+      resetBranch(session);
     }
-    if (session.branch.pending) return;
+    const { branch } = session;
+    if (branch.requestController) return;
     const now = Date.now();
-    if (now - session.branch.cacheTime < 5000) return;
-    session.branch.pending = true;
-    session.branch.cacheTime = now;
-    const token = ++session.branch.requestToken;
+    if (now - branch.cacheTime < 5000) return;
+    branch.cacheTime = now;
     const controller = new AbortController();
-    session.branch.requestController = controller;
+    branch.requestController = controller;
     try {
       const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
         cwd: session.cwd, timeout: 2000, signal: controller.signal,
       });
-      if (!isCurrent(session) || token !== session.branch.requestToken || session.footerData || result.code !== 0) return;
-      const branch = result.stdout.trim();
-      if (branch !== session.branch.cachedBranch) {
-        session.branch.cachedBranch = branch;
+      if (!isCurrent(session) || session.branch !== branch || result.code !== 0) return;
+      const name = result.stdout.trim();
+      if (name !== branch.cachedBranch) {
+        branch.cachedBranch = name;
         requestStatusRenderFor(session);
       }
     } catch (error) {
       if (!isAbortError(error) && !isStaleExtensionContextError(error)) handleExtensionError(error, "git branch");
     } finally {
-      if (session.branch.requestController === controller) {
-        session.branch.requestController = undefined;
-        session.branch.pending = false;
-      }
+      branch.requestController = undefined;
     }
   };
 
@@ -839,8 +837,7 @@ export function registerTokyoNightExtension(
     session.renderRecovery?.dispose();
     session.renderRecovery = undefined;
     resetWorking(session);
-    abortBranch(session.branch);
-    session.branch.requestToken += 1;
+    resetBranch(session);
     session.refreshScheduler?.dispose();
     if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
     if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
@@ -850,25 +847,21 @@ export function registerTokyoNightExtension(
 
   const teardownSessionUI = (session: SessionState, clearUI: boolean): void => {
     const resources = session.resources;
-    const { rainManager, rainPanel, editor, editorFactory, footerOwned, footerSubscription } = resources;
+    const { rainManager, rainPanel, editor, editorFactory, footer } = resources;
     resources.editor = null;
     resources.editorFactory = null;
     resources.rainPanel = null;
     resources.rainManager = null;
     resources.statusTui = null;
     resources.renderFullscreenStatus = null;
-    resources.footerSubscription = null;
-    resources.footerOwned = false;
-    session.footerData = null;
+    resources.footer = null;
     rainManager?.stop();
     rainPanel?.dispose();
     editor?.dispose();
-    try { footerSubscription?.dispose(); }
-    catch (error) { handleExtensionError(error, "footer subscription teardown"); }
 
     const canClearUI = () => clearUI && session.mode === "tui" && session.hasUI && !activeSession;
     if (!canClearUI()) return;
-    if (footerOwned) {
+    if (footer) {
       try { session.ui.setFooter(undefined); }
       catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer teardown"); }
     }
@@ -1130,28 +1123,21 @@ export function registerTokyoNightExtension(
       };
     };
     const footerFactory = (_tui: TUI, _theme: Theme, footerData: ReadonlyFooterDataProvider) => {
-      session.footerData = footerData;
-      session.resources.footerOwned = true;
-      syncFooterBranch(session, footerData);
-      const unsubscribe = footerData.onBranchChange(() => syncFooterBranch(session, footerData));
-      const subscription = {
-        active: true,
-        dispose: () => {
-          if (!subscription.active) return;
-          subscription.active = false;
-          unsubscribe();
-          if (session.resources.footerSubscription === subscription) {
-            session.resources.footerSubscription = null;
-            session.resources.footerOwned = false;
-            session.footerData = null;
-          }
-        },
-      };
-      session.resources.footerSubscription = subscription;
+      const footer = { data: footerData };
+      if (isCurrent(session)) {
+        session.resources.footer = footer;
+        watchFooterBranch(session);
+      }
       return {
-        invalidate: () => session.requestStatusRender?.(),
+        invalidate: () => {
+          if (session.resources.footer === footer) session.requestStatusRender?.();
+        },
         render: () => [],
-        dispose: () => subscription.dispose(),
+        dispose: () => {
+          if (session.resources.footer !== footer) return;
+          session.resources.footer = null;
+          resetBranch(session);
+        },
       };
     };
 
@@ -1339,9 +1325,8 @@ export function registerTokyoNightExtension(
       cwd: ctx.cwd,
       identityKey,
       disposed: false,
-      footerData: null,
-      branch: { cachedBranch: "", cacheTime: 0, pending: false, requestToken: 0, requestController: undefined },
-      resources: { editorFactory: null, editor: null, rainPanel: null, rainManager: null, statusTui: null, renderFullscreenStatus: null, footerOwned: false, footerSubscription: null },
+      branch: { cachedBranch: "", cacheTime: 0 },
+      resources: { editorFactory: null, editor: null, rainPanel: null, rainManager: null, statusTui: null, renderFullscreenStatus: null, footer: null },
       refreshScheduler: undefined,
       renderRecovery: undefined,
       terminalRecovery: undefined,
@@ -1650,6 +1635,7 @@ export function registerTokyoNightExtension(
             notify: (message, level) => ctx.ui.notify(message, level),
             onConfigChange: (change: NeonStudioConfigChange) => {
               if (!isCurrent(studioSession)) return;
+              if (change.kind === "status" && change.key === "git") watchFooterBranch(studioSession);
               if (
                 change.kind === "config" &&
                 (
