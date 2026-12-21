@@ -954,7 +954,7 @@ describe("Tokyo Night session logging", () => {
       expect(console[method]).toBe(spies[index]);
     }
     const own = await readFile(getTokyoNightLogPath(agentDir), "utf8");
-    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
     expect(own).toContain("internal render: Error: panel failed");
     expect(own).not.toContain("outside");
     expect(external).not.toContain("panel failed");
@@ -984,7 +984,7 @@ describe("Tokyo Night session logging", () => {
       expect(console.log).toBe(log);
       expect(clear).not.toHaveBeenCalled();
       expect(log).not.toHaveBeenCalled();
-      const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+      const external = await readFile(path.join(agentDir, "console.log"), "utf8");
       expect(external).toContain("still captured");
     } finally {
       vi.unstubAllGlobals();
@@ -1006,7 +1006,7 @@ describe("Tokyo Night session logging", () => {
     }
     cached("after shutdown");
     expect(original).toHaveBeenCalledWith("after shutdown");
-    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
     expect(external).toContain("cached while active");
     expect(external).not.toContain("after shutdown");
   });
@@ -1025,7 +1025,7 @@ describe("Tokyo Night session logging", () => {
     const own = await readFile(getTokyoNightLogPath(agentDir), "utf8");
     expect(own).toContain("keep this error");
     expect(own).not.toContain("dropped");
-    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
     expect(external).toContain("last external message");
     expect(Buffer.byteLength(external)).toBeLessThanOrEqual(TOKYO_NIGHT_LOG_MAX_BYTES);
   });
@@ -1044,7 +1044,7 @@ describe("Tokyo Night session logging", () => {
       await second.emit("session_shutdown", { reason: "quit" }, second.ctx);
     }
     expect(console.log).toBe(original);
-    const external = await readFile(path.join(agentDir, "pi-tokyo-night-console.log"), "utf8");
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
     expect(external.split("after reload")).toHaveLength(2);
   });
 

@@ -389,7 +389,7 @@ export function flushErrorLogWrites(): Promise<void> {
 // A noisy extension must not evict pending Tokyo Night errors.
 export function appendConsoleLog(level: string, message: string): void {
   appendLogLine(
-    path.join(getAgentDir(), "pi-tokyo-night-console.log"),
+    path.join(getAgentDir(), "console.log"),
     `[${new Date().toISOString()}] ${level} ${message}\n`,
     getLogWriterState(CONSOLE_WRITER_KEY),
   );

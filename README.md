@@ -117,7 +117,7 @@ The example below shows the defaults for a fresh installation. Auto adjusts rain
 In both normal and fullscreen TUI sessions, Tokyo Night automatically redirects global `console` output so logs cannot overwrite the editor or status bar. Pi stores two separate files in its agent directory (`~/.pi/agent` by default, or `PI_CODING_AGENT_DIR`).
 
 - `pi-tokyo-night.log` records Tokyo Night's own errors.
-- `pi-tokyo-night-console.log` records intercepted Console output from Pi and other extensions.
+- `console.log` records intercepted Console output from Pi and other extensions.
 
 Each file has its own 1 MiB limit. RPC, JSON and print modes are unaffected. Direct writes to stdout or stderr and functions saved before interception can still reach the terminal.
 
