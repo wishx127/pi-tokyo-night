@@ -357,10 +357,14 @@ describe("working indicator compatibility regression", () => {
       await phase("text_delta");
       expect(host.workingLine()).toBe("⠙ Streaming 0.0s");
 
-      fixture.ui.setWorkingMessage.mockImplementationOnce(() => { throw new Error("This extension ctx is stale"); });
-      await vi.advanceTimersByTimeAsync(100);
+      fixture.ui.setWorkingMessage.mockClear().mockImplementationOnce(() => { throw new Error("This extension ctx is stale"); });
+      // A visible rain frame can defer publication by one 50ms streaming frame.
+      // Check each attempt halfway between successive 100ms working ticks.
+      await vi.advanceTimersByTimeAsync(150);
+      expect(fixture.ui.setWorkingMessage).toHaveBeenCalledTimes(1);
       expect(host.workingLine()).toBe("⠙ Streaming 0.0s");
       await vi.advanceTimersByTimeAsync(100);
+      expect(fixture.ui.setWorkingMessage).toHaveBeenCalledTimes(2);
       expect(host.workingLine()).toBe("⠹ Streaming 0.2s");
 
       await fixture.emit("agent_end", {}, fixture.ctx);
