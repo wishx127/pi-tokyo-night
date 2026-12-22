@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -7,12 +7,18 @@ import { describe, expect, it, vi } from "vitest";
 import {
   readUsageHistory,
   summarizeUsageHistory,
+  UsageHistoryCache,
   type UsageHistory,
 } from "./usage-history";
 
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return { ...fs, createReadStream: vi.fn(fs.createReadStream) };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rename: vi.fn(fs.rename), writeFile: vi.fn(fs.writeFile) };
 });
 
 function localDate(
@@ -182,6 +188,151 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
+  it("reuses unchanged records within a Pi session and checks the calendar day and file list again", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const options = { sessionsDirectory, cachePath: null, sessionCache };
+    const file = join(sessionsDirectory, "a.jsonl");
+    const now = new Date(2026, 2, 10, 15);
+    const tomorrow = new Date(2026, 2, 11, 15);
+    const entry = (input: number) => JSON.stringify({
+      type: "usage", timestamp: now.getTime(), usage: { input },
+    }) + "\n";
+    try {
+      await writeFile(file, entry(10));
+      const first = await readUsageHistory({ ...options, now });
+      vi.mocked(createReadStream).mockClear();
+      const next = await readUsageHistory({ ...options, now: tomorrow });
+      expect(next?.records).toBe(first?.records);
+      expect(next?.collectedAt).toBe(tomorrow.getTime());
+      expect(createReadStream).not.toHaveBeenCalled();
+
+      await writeFile(file, entry(10) + entry(20));
+      await writeFile(join(sessionsDirectory, "b.jsonl"), entry(30));
+      const changed = await readUsageHistory(options);
+      expect(changed?.records.map((r) => r.tokens)).toEqual([10, 20, 30]);
+      await rm(file);
+      const removed = await readUsageHistory(options);
+      expect(removed?.records.map((r) => r.tokens)).toEqual([30]);
+    } finally {
+      await sessionCache.dispose();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("returns usage before a blocked write and flushes only the latest pending snapshot at shutdown", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const cachePath = join(sessionsDirectory, "cache.json");
+    const options = { sessionsDirectory, sessionCache, cachePath };
+    const file = join(sessionsDirectory, "one.jsonl");
+    const entry = (input: number) => JSON.stringify({
+      type: "usage", timestamp: 1, usage: { input }, content: "private body",
+    });
+    const publish = vi.mocked(rename);
+    const original = publish.getMockImplementation()!;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    publish.mockClear().mockImplementationOnce(async (...args) => {
+      await blocked;
+      await original(...args);
+    });
+    let displayed: number | undefined;
+    let read: Promise<void> | undefined;
+    try {
+      await writeFile(file, entry(1));
+      read = readUsageHistory(options).then((history) => { displayed = history?.records[0]?.tokens; });
+      await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
+      expect(displayed).toBe(1);
+      for (const input of [22, 333]) {
+        await writeFile(file, entry(input));
+        expect((await readUsageHistory(options))?.records[0]?.tokens).toBe(input);
+      }
+      expect(publish).toHaveBeenCalledOnce();
+      release();
+      await sessionCache.dispose();
+      expect(publish).toHaveBeenCalledTimes(2);
+      const persisted = await readFile(cachePath, "utf8");
+      expect(persisted).not.toContain("private body");
+      expect(JSON.parse(persisted).files[file].records[0].tokens).toBe(333);
+    } finally {
+      release();
+      await read;
+      await sessionCache.dispose();
+      publish.mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the visible totals and retries a failed cache save on the next unchanged read", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const cachePath = join(sessionsDirectory, "cache.json");
+    const options = { sessionsDirectory, sessionCache, cachePath };
+    const publish = vi.mocked(rename);
+    try {
+      await writeFile(join(sessionsDirectory, "a.jsonl"), JSON.stringify({
+        type: "usage", timestamp: 1, usage: { input: 42 },
+      }));
+      publish.mockClear().mockRejectedValueOnce(new Error("disk unavailable"));
+      const first = await readUsageHistory(options);
+      expect(first?.records[0]?.tokens).toBe(42);
+      await vi.waitFor(async () => {
+        expect(publish).toHaveBeenCalledOnce();
+        expect(await readdir(sessionsDirectory)).toEqual(["a.jsonl"]);
+      });
+      expect((await readUsageHistory(options))?.records).toBe(first?.records);
+      await sessionCache.dispose();
+      expect(publish).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(await readFile(cachePath, "utf8")).version).toBe(4);
+    } finally {
+      await sessionCache.dispose();
+      publish.mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([4096, 0])("chunks large caches with %i records and reopens them from disk", async (length) => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const cachePath = join(sessionsDirectory, "cache.json");
+    const sessionCache = new UsageHistoryCache();
+    const write = vi.mocked(writeFile);
+    const original = write.getMockImplementation()!;
+    let chunks = 0;
+    try {
+      const entries = Array.from({ length }, (_, i) => JSON.stringify({
+        type: "usage", timestamp: i + 1, model: 'model "星"', usage: { input: i + 1 },
+      }));
+      // Exercise a cache dominated by file metadata without creating thousands of files.
+      if (!length) entries.push(JSON.stringify({ type: "session", id: "x".repeat(150_000) }));
+      await writeFile(join(sessionsDirectory, "large.jsonl"), entries.join("\n"));
+      await writeFile(join(sessionsDirectory, "empty.jsonl"), "");
+      write.mockImplementationOnce(async (file, data, options) => {
+        if (typeof data === "string" || ArrayBuffer.isView(data)) return original(file, data, options);
+        const source = data;
+        async function* count() {
+          for await (const chunk of source) {
+            chunks++;
+            yield chunk;
+          }
+        }
+        await original(file, count(), options);
+      });
+      const first = await readUsageHistory({ sessionsDirectory, cachePath, sessionCache });
+      await sessionCache.dispose();
+      expect(first?.records).toHaveLength(length);
+      expect(chunks).toBeGreaterThan(1);
+      vi.mocked(createReadStream).mockClear();
+      const reopened = await readUsageHistory({ sessionsDirectory, cachePath });
+      expect(reopened?.records).toEqual(first?.records);
+      expect(createReadStream).not.toHaveBeenCalled();
+    } finally {
+      await sessionCache.dispose();
+      write.mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("writes a metadata-only cache without prompt content", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const sessionFile = join(sessionsDirectory, "session.jsonl");
@@ -255,24 +406,27 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
-  it("cancels active reads without opening queued files or replacing the cache", async () => {
+  it.each(["panel", "session"])("cancels active reads on %s close without opening queued files or replacing the cache", async (owner) => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const cachePath = join(sessionsDirectory, "usage-cache.json");
     const controller = new AbortController();
+    const sessionCache = new UsageHistoryCache();
     let pending: ReturnType<typeof readUsageHistory> | undefined;
     try {
       await writeFile(cachePath, "{}");
       await Promise.all([1, 2, 3, 4, 5].map((n) => writeFile(join(sessionsDirectory, `${n}.jsonl`), "")));
       const streams = holdSessionReads();
-      pending = readUsageHistory({ sessionsDirectory, cachePath, signal: controller.signal });
+      pending = readUsageHistory({ sessionsDirectory, cachePath, sessionCache, signal: controller.signal });
       await vi.waitFor(() => expect(streams.size).toBe(4));
-      controller.abort();
+      if (owner === "session") await sessionCache.dispose();
+      else controller.abort();
       await expect(pending).resolves.toBeNull();
       expect(streams.size).toBe(4);
       expect([...streams.values()].every((stream) => stream.destroyed)).toBe(true);
       expect(await readFile(cachePath, "utf8")).toBe("{}");
     } finally {
       controller.abort();
+      await sessionCache.dispose();
       await pending;
       vi.mocked(createReadStream).mockReset();
       await rm(sessionsDirectory, { recursive: true, force: true });

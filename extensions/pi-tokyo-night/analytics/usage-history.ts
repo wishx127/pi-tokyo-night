@@ -1,4 +1,5 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   mkdir,
@@ -50,8 +51,9 @@ export interface ReadUsageHistoryOptions {
   sessionsDirectory?: string;
   now?: Date;
   signal?: AbortSignal;
-  /** Defaults to an extension-owned metadata cache; null disables caching. */
+  /** Defaults to an extension-owned metadata cache; null disables disk caching. */
   cachePath?: string | null;
+  sessionCache?: UsageHistoryCache;
 }
 
 type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string };
@@ -464,21 +466,39 @@ async function renameCacheFile(source: string, destination: string): Promise<voi
   }
 }
 
+// writeFile awaits each chunk, leaving time for input and repainting even
+// when a single session accounts for most of the cache.
+function* encodeUsageHistoryCache(states: Map<string, CachedFileState>): Generator<string> {
+  const batchSize = 256;
+  let chunk = `{"version":${USAGE_HISTORY_CACHE_VERSION},"files":{`;
+  let separator = "";
+  for (const [path, { records, ...metadata }] of states) {
+    chunk += `${separator}${JSON.stringify(path)}:${JSON.stringify(metadata).slice(0, -1)},"records":[`;
+    separator = ",";
+    // Check the chunk size even for sessions with only a header.
+    let offset = 0;
+    do {
+      if (offset > 0) chunk += ",";
+      chunk += JSON.stringify(records.slice(offset, offset + batchSize)).slice(1, -1);
+      offset += batchSize;
+      if (chunk.length >= 128 * 1024) {
+        yield chunk;
+        chunk = "";
+      }
+    } while (offset < records.length);
+    chunk += "]}";
+  }
+  yield chunk + "}}";
+}
+
 async function saveUsageHistoryCache(
   cachePath: string,
   states: Map<string, CachedFileState>,
 ): Promise<void> {
-  const files: Record<string, CachedFileState> = {};
-  for (const [filePath, state] of states) files[filePath] = state;
-
   await mkdir(dirname(cachePath), { recursive: true });
-  const temporaryPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  const temporaryPath = `${cachePath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(
-      temporaryPath,
-      JSON.stringify({ version: USAGE_HISTORY_CACHE_VERSION, files }),
-      "utf8",
-    );
+    await writeFile(temporaryPath, encodeUsageHistoryCache(states), "utf8");
     await renameCacheFile(temporaryPath, cachePath);
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => {});
@@ -617,10 +637,69 @@ async function scanSessionFile(
   return parsed;
 }
 
+type UsageSnapshot = {
+  sessionsDirectory: string;
+  cachePath: string | null;
+  files: Map<string, CachedFileState>;
+  records: readonly UsageRecord[];
+  retrySave?: boolean;
+};
+
+/** One owner per live Pi session, shared across Studio openings. */
+export class UsageHistoryCache {
+  private snapshot?: UsageSnapshot;
+  private scan?: AbortController;
+  private pending?: { path: string; files: Map<string, CachedFileState> };
+  private writing?: Promise<void>;
+  private disposed = false;
+
+  begin(sessionsDirectory: string, cachePath: string | null, signal?: AbortSignal) {
+    this.scan?.abort();
+    this.scan = new AbortController();
+    if (this.disposed) this.scan.abort();
+    const previous = this.snapshot;
+    return {
+      signal: signal ? AbortSignal.any([signal, this.scan.signal]) : this.scan.signal,
+      previous: previous?.sessionsDirectory === sessionsDirectory && previous.cachePath === cachePath
+        ? previous : undefined,
+    };
+  }
+
+  remember(snapshot: UsageSnapshot | undefined): void {
+    this.snapshot = snapshot;
+  }
+
+  save(path: string, files: Map<string, CachedFileState>): void {
+    this.pending = { path, files };
+    this.writing ??= this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    // Let Studio receive the result first. Only the latest pending view needs saving.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    while (this.pending) {
+      const { path, files } = this.pending;
+      this.pending = undefined;
+      await saveUsageHistoryCache(path, files).catch(() => {
+        if (this.snapshot?.files === files) this.snapshot.retrySave = true;
+      });
+    }
+    this.writing = undefined;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.scan?.abort();
+    this.snapshot = undefined;
+    await this.writing;
+  }
+}
+
 /** Read reported usage from every local Pi session. */
 export async function readUsageHistory(
   options: ReadUsageHistoryOptions = {},
 ): Promise<UsageHistory | null> {
+  if (options.signal?.aborted) return null;
   const now = options.now ?? new Date();
   const sessionsDirectory = options.sessionsDirectory ?? join(getAgentDir(), "sessions");
   const cachePath = options.cachePath === undefined
@@ -628,12 +707,15 @@ export async function readUsageHistory(
       ? getUsageHistoryCachePath()
       : null
     : options.cachePath;
+  const request = options.sessionCache?.begin(sessionsDirectory, cachePath, options.signal);
+  const signal = request?.signal ?? options.signal;
   const files: string[] = [];
-  await collectSessionFiles(sessionsDirectory, files, options.signal, true);
-  if (options.signal?.aborted) return null;
+  await collectSessionFiles(sessionsDirectory, files, signal, true);
+  if (signal?.aborted) return null;
 
-  const previous = cachePath ? await loadUsageHistoryCache(cachePath) : new Map<string, CachedFileState>();
-  if (options.signal?.aborted) return null;
+  const snapshot = request?.previous;
+  const previous = snapshot?.files ?? (cachePath ? await loadUsageHistoryCache(cachePath) : new Map<string, CachedFileState>());
+  if (signal?.aborted) return null;
 
   files.sort();
   // Bound open streams and abort listeners. Merge in filename order even
@@ -641,35 +723,46 @@ export async function readUsageHistory(
   const results = new Array<SessionUsage | CachedFileState | undefined>(files.length);
   let next = 0;
   const scan = async () => {
-    while (next < files.length && !options.signal?.aborted) {
+    while (next < files.length && !signal?.aborted) {
       const index = next++;
       const filePath = files[index]!;
-      results[index] = await scanSessionFile(filePath, previous.get(filePath), options.signal);
+      results[index] = await scanSessionFile(filePath, previous.get(filePath), signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(files.length, SESSION_SCAN_CONCURRENCY) }, scan));
-  if (options.signal?.aborted) return null;
+  if (signal?.aborted) return null;
+  const dirty = previous.size !== files.length ||
+    files.some((path, index) => !results[index] || results[index] !== previous.get(path));
+  if (snapshot && !dirty) {
+    if (cachePath && snapshot.retrySave) {
+      snapshot.retrySave = false;
+      options.sessionCache?.save(cachePath, previous);
+    }
+    return { records: snapshot.records, collectedAt: now.getTime() };
+  }
 
   const current = new Map<string, CachedFileState>();
   const sessions = new Map<string, SessionUsage>();
-  let dirty = previous.size !== files.length;
   for (const [index, filePath] of files.entries()) {
     const result = results[index];
-    if (!result || result !== previous.get(filePath)) dirty = true;
     if (!result) continue;
     sessions.set(sessionPath(resolve(filePath)), result);
     if ("mtimeMs" in result) current.set(filePath, result);
   }
 
-  if (cachePath && dirty && !options.signal?.aborted) {
+  const records = dedupeUsageRecords(sessions);
+  if (options.sessionCache) {
+    // Never reuse a partial view when a file changed during its read.
+    options.sessionCache.remember(current.size === files.length
+      ? { sessionsDirectory, cachePath, files: current, records }
+      : undefined);
+    if (cachePath && dirty) options.sessionCache.save(cachePath, current);
+  } else if (cachePath && dirty) {
     await saveUsageHistoryCache(cachePath, current).catch(() => {
       // Cache failures only make a later Dashboard open slower.
     });
-    if (options.signal?.aborted) return null;
+    if (signal?.aborted) return null;
   }
 
-  return {
-    records: dedupeUsageRecords(sessions),
-    collectedAt: now.getTime(),
-  };
+  return { records, collectedAt: now.getTime() };
 }

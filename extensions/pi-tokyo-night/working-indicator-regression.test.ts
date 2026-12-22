@@ -80,6 +80,7 @@ function mountHost(fixture: ReturnType<typeof makeFixture>, withLoader = true) {
   fixture.ui.setWorkingMessage.mockImplementation((message: string) => loader?.setMessage(message ?? "Working"));
   return {
     terminal, tui, widgets,
+    workingLine: () => loader?.render(terminal.columns).join("").replace(/\x1b\[[0-9;]*m/g, "").trim() ?? "",
     get editor() { return editor; },
     get renders() { return renders; },
     reset() { renders = 0; },
@@ -313,6 +314,61 @@ describe("working indicator compatibility regression", () => {
       expect(fixture.ui.setWorkingMessage).not.toHaveBeenCalled();
       expect(fixture.ui.setWorkingIndicator).not.toHaveBeenCalled();
       expect(fixture.ui.setWorkingVisible).not.toHaveBeenCalled();
+    }
+  });
+
+  it("shows every spinner glyph in order on the shared 100ms working clock", async () => {
+    vi.useFakeTimers();
+    vi.mocked(TokyoConfigManager.prototype.read).mockImplementation(async function (this: TokyoConfigManager) {
+      this.set("rainMode", "static");
+    });
+    const fixture = makeFixture();
+    const host = mountHost(fixture);
+    try {
+      await fixture.emit("session_start", {}, fixture.ctx);
+      fixture.ui.setWorkingMessage.mockClear();
+      await fixture.emit("agent_start", {}, fixture.ctx);
+      await fixture.emit("turn_start", {}, fixture.ctx);
+      const frames = [host.workingLine()[0]];
+      for (let i = 0; i < 10; i++) {
+        await vi.advanceTimersByTimeAsync(100);
+        frames.push(host.workingLine()[0]);
+      }
+      expect(frames.join("")).toBe("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋");
+      expect(fixture.ui.setWorkingMessage).toHaveBeenCalledTimes(11);
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+      host.stop();
+    }
+  });
+
+  it("advances once when a phase change coincides with a tick and retries a missed glyph", async () => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    const host = mountHost(fixture);
+    const phase = (type: string) => fixture.emit("message_update", { assistantMessageEvent: { type } }, fixture.ctx);
+    try {
+      await fixture.emit("session_start", {}, fixture.ctx);
+      await fixture.emit("agent_start", {}, fixture.ctx);
+      await vi.advanceTimersByTimeAsync(80);
+      await phase("thinking_delta");
+      expect(host.workingLine()).toBe("⠋ Thinking 0.0s");
+      await vi.advanceTimersByTimeAsync(20);
+      await phase("text_delta");
+      expect(host.workingLine()).toBe("⠙ Streaming 0.0s");
+
+      fixture.ui.setWorkingMessage.mockImplementationOnce(() => { throw new Error("This extension ctx is stale"); });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(host.workingLine()).toBe("⠙ Streaming 0.0s");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(host.workingLine()).toBe("⠹ Streaming 0.2s");
+
+      await fixture.emit("agent_end", {}, fixture.ctx);
+      await fixture.emit("agent_start", {}, fixture.ctx);
+      expect(host.workingLine()).toBe("⠋ Waiting 0.0s");
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+      host.stop();
     }
   });
 
