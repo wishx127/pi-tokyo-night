@@ -967,6 +967,70 @@ describe("Tokyo Night session logging", () => {
     }
   });
 
+  it("preserves custom redaction for global, nested, pre-bound and imported Console output", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const cached = nodeConsole.log.bind(nodeConsole);
+    const note = { text: "private-note", [inspect.custom]: () => "[hidden]" };
+    vi.stubGlobal("console", nodeConsole);
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      console.log(note);
+      console.warn("nested %O", { note });
+      cached("cached", note);
+      importedLog("imported", note);
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      vi.unstubAllGlobals();
+    }
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
+    expect(external).not.toContain("private-note");
+    expect(external).toContain("LOG [hidden]");
+    expect(external).toContain("WARN nested { note: [hidden] }");
+    expect(external).toContain("cached [hidden]");
+    expect(external).toContain("imported [hidden]");
+  });
+
+  it("contains throwing and reentrant inspectors without printing raw values or losing later logs", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const raw = vi.spyOn(console, "error").mockImplementation(() => {});
+    const note = {
+      text: "private-note",
+      [inspect.custom]() {
+        console.error("recursive output");
+        return "[hidden]";
+      },
+    };
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      console.error({ text: "private-note", [inspect.custom]() { throw new Error("cannot inspect"); } });
+      console.error(note);
+      console.error("still active");
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    expect(console.error).toBe(raw);
+    expect(raw).not.toHaveBeenCalled();
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
+    expect(external).not.toMatch(/private-note|recursive output|cannot inspect/);
+    expect(external).toContain("ERROR [hidden]");
+    expect(external).toContain("ERROR still active");
+  });
+
+  it("keeps custom inspection opt-in for console.dir", async () => {
+    const fixture = makeIntegrationFixture("tui");
+    const value = { label: "ordinary-field", [inspect.custom]: () => "[custom]" };
+    try {
+      await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+      console.dir(value);
+      console.dir(value, { customInspect: true });
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    const external = await readFile(path.join(agentDir, "console.log"), "utf8");
+    expect(external.split("ordinary-field")).toHaveLength(2);
+    expect(external).toContain("DIR [custom]");
+  });
+
   it("captures previously bound and imported Node Console methods without replacing process streams", async () => {
     const fixture = makeIntegrationFixture("tui");
     const cached = nodeConsole.log.bind(nodeConsole);

@@ -172,17 +172,15 @@ describe("BorderlessEditor scroll hints", () => {
 });
 
 describe("BorderlessEditor short terminals", () => {
-  it.each([
-    ["regular", 8, 10],
-    ["regular", 4, 5],
-    ["fullscreen", 8, 10],
-  ] as const)("keeps the selected completion visible in %s mode at height %i", async (mode, rows, count) => {
-    const tui = { requestRender: vi.fn(), mode, terminal: { rows: Number(rows) } };
+  function makeCompletingEditor(
+    mode: "regular" | "fullscreen", rows: number, count: number, prefix = "/", getWorkingRows?: () => number,
+  ) {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows } };
     const editor = new BorderlessEditor(
       tui as unknown as TUI,
       { selectList: { selectedText: (text: string) => "\x1b[31m" + text + "\x1b[0m" } } as EditorTheme,
       { matches: () => false } as unknown as KeybindingsManager,
-      { config: { get: () => configShape(true, true) } as any },
+      { config: { get: () => configShape(true, true) } as any, getWorkingRows },
       { autocompleteMaxVisible: count },
     );
     const items = Array.from({ length: count }, (_, i) => ({
@@ -191,11 +189,21 @@ describe("BorderlessEditor short terminals", () => {
     }));
     editor.focused = true;
     editor.setAutocompleteProvider({
-      getSuggestions: async () => ({ prefix: "/", items }),
-      applyCompletion: (_lines, _row, _col, item) => ({
-        lines: [item.value], cursorLine: 0, cursorCol: item.value.length,
+      getSuggestions: async () => ({ prefix, items }),
+      applyCompletion: (lines, row, _col, item) => ({
+        lines: lines.map((line, index) => index === row ? item.value : line),
+        cursorLine: row, cursorCol: item.value.length,
       }),
     });
+    return { editor: editor as BorderlessEditor & typeof EditorProto, tui };
+  }
+
+  it.each([
+    ["regular", 8, 10],
+    ["regular", 4, 5],
+    ["fullscreen", 8, 10],
+  ] as const)("keeps the selected completion visible in %s mode at height %i", async (mode, rows, count) => {
+    const { editor, tui } = makeCompletingEditor(mode, rows, count);
     editor.handleInput("/");
     await vi.waitFor(() => expect(editor.render(40).join("")).toContain("option-1"));
     editor.handleInput("\x1b[A");
@@ -210,12 +218,80 @@ describe("BorderlessEditor short terminals", () => {
     tui.terminal.rows = rows;
     editor.render(40);
     if (mode === "fullscreen" && typeof EditorProto.handleMouse === "function") {
-      (editor as BorderlessEditor & typeof EditorProto).handleMouse(mouseEvent(6, compact.length - 2, 40, compact.length));
+      editor.handleMouse(mouseEvent(6, compact.length - 2, 40, compact.length));
       expect(editor.getText()).toBe("option-" + (count - 1));
     } else {
       editor.handleInput("\t");
       expect(editor.getText()).toBe("option-" + count);
     }
+  });
+
+  it.each([
+    ["fullscreen", 8, "first"],
+    ["fullscreen", 8, "last"],
+    ["regular", 4, "last"],
+  ] as const)("keeps the cursor and completion together in %s at height %i on the %s line", async (mode, rows, position) => {
+    const first = position === "first";
+    const { editor, tui } = makeCompletingEditor(mode, 30, 5, first ? "/" : "./");
+    const body = "Row1\nRow2\nRow3\nRow4";
+    editor.setText(first ? "\n" + body : body + "\n./");
+    editor.render(40);
+    if (first) {
+      for (let i = 0; i < 4; i++) editor.handleInput("\x1b[A");
+    }
+    editor.handleInput(first ? "/" : "\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    const draft = editor.getText();
+    tui.terminal.rows = rows;
+    for (const index of [1, 5]) {
+      if (index === 5) editor.handleInput("\x1b[A");
+      const compact = editor.render(40);
+      expect(compact.join("")).toContain(CURSOR_MARKER);
+      expect(compact.join("")).toContain("→ option-" + index);
+      expect(compact.length).toBeLessThanOrEqual(rows - (mode === "fullscreen" ? 3 : 0));
+    }
+    tui.terminal.rows = 30;
+    const expanded = editor.render(40).join("");
+    expect(expanded).toContain("Row1");
+    expect(expanded).toContain("Row4");
+    expect(expanded).toContain("→ option-5");
+    expect(editor.getText()).toBe(draft);
+    tui.terminal.rows = rows;
+    const compact = editor.render(40);
+    if (typeof EditorProto.handleMouse === "function") {
+      editor.handleMouse(mouseEvent(6, compact.findIndex(line => line.includes("→ option-5")), 40, compact.length));
+    } else {
+      editor.handleInput("\t");
+    }
+    expect(editor.getText()).toBe(first ? "option-5\n" + body : body + "\noption-5");
+  });
+
+  it("keeps the selection visible alongside the loader or two rows of widgets", async () => {
+    let workingRows = 2;
+    const { editor } = makeCompletingEditor("fullscreen", 8, 5, "./", () => workingRows);
+    editor.setText("One\nTwo\nThree\nFour\n./");
+    editor.handleInput("\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    editor.handleInput("\x1b[B");
+    for (const [working, available] of [[2, 3], [3, 2], [0, 3]] as const) {
+      workingRows = working;
+      const lines = editor.render(40);
+      expect(lines.slice(0, available).join("")).toContain("→ option-2");
+      expect(lines.join("")).toContain(CURSOR_MARKER);
+    }
+    expect(editor.getText()).toBe("One\nTwo\nThree\nFour\n./");
+  });
+
+  it.skipIf(!EditorProto.handleMouse)("maps clicks to input above a completion after clipping earlier rows", async () => {
+    const { editor, tui } = makeCompletingEditor("fullscreen", 30, 5, "./");
+    editor.setText("Row1\nRow2\nRow3\nRow4\nRow5\n./");
+    editor.handleInput("\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    tui.terminal.rows = 8;
+    const lines = editor.render(40);
+    expect(lines.join("")).toContain("→ option-1");
+    editor.handleMouse(mouseEvent(5, lines.findIndex(line => line.includes(CURSOR_MARKER)), 40, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 5, col: 1 });
   });
 
   it.each(["regular", "fullscreen"] as const)("keeps the first edited line visible and restores status on resize in %s mode", (mode) => {

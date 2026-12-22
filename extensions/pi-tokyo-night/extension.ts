@@ -956,6 +956,18 @@ export function registerTokyoNightExtension(
   const createSessionResources = (session: SessionState): void => {
     const workingLayout = new Text("", 1, 0);
     let measuredWorkingMessage: string | undefined;
+    const measureWorkingRows = (width: number): number => {
+      const message = session.working.lastMessage === undefined
+        ? undefined
+        : session.working.indicatorOwned
+          ? session.working.lastMessage
+          : `⠋ ${session.working.lastMessage}`;
+      if (message !== measuredWorkingMessage) {
+        workingLayout.setText(message ?? "");
+        measuredWorkingMessage = message;
+      }
+      return Math.max(2, 1 + workingLayout.render(width).length);
+    };
     const borderlessDependencies: BorderlessEditorDependencies = {
       config: configManager,
       getPalette: () =>
@@ -1040,6 +1052,7 @@ export function registerTokyoNightExtension(
         keybindings,
         {
           ...borderlessDependencies,
+          getWorkingRows: () => session.working.active ? measureWorkingRows(tui.terminal.columns) : 0,
           renderFullscreenStatus: (width) =>
             session.resources.renderFullscreenStatus?.(width) ?? [],
         },
@@ -1083,16 +1096,7 @@ export function registerTokyoNightExtension(
           const editorRows = surface.render(width).length;
           const statusRows = isFullscreenTui(tui)
             ? 0 : renderStatusLines(width, session.ui.theme).length;
-          const message = session.working.lastMessage === undefined
-            ? undefined
-            : session.working.indicatorOwned
-              ? session.working.lastMessage
-              : `⠋ ${session.working.lastMessage}`;
-          if (message !== measuredWorkingMessage) {
-            workingLayout.setText(message ?? "");
-            measuredWorkingMessage = message;
-          }
-          const workingRows = Math.max(2, 1 + workingLayout.render(width).length);
+          const workingRows = measureWorkingRows(width);
           // One above-widget separator and one history row, plus the loader
           // (including wrapped tool names), must stay below the animated rows.
           return Math.max(0, Math.floor(terminalRows) - editorRows - statusRows - workingRows - 2);

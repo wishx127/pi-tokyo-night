@@ -1,5 +1,5 @@
 import { Writable } from "node:stream";
-import { formatWithOptions, inspect } from "node:util";
+import { format, inspect } from "node:util";
 import { appendConsoleLog } from "./error-log";
 
 const BRIDGE_KEY = Symbol.for("pi-tokyo-night.tui-console");
@@ -55,9 +55,10 @@ function intercept(target: Console): () => void {
       if (writing) return;
       writing = true;
       try {
+        // Custom inspectors can redact fields. Only console.dir opts out by default.
         let message = method === "dir"
-          ? inspect(args[0], { ...args[1] as object, customInspect: false, colors: false })
-          : formatWithOptions({ customInspect: false }, ...args);
+          ? inspect(args[0], { customInspect: false, ...args[1] as object, colors: false })
+          : format(...args);
         if (method === "trace") {
           const trace = new Error(message);
           trace.name = "Trace";

@@ -27,6 +27,7 @@ type MouseBounds = { x: number; y: number; width: number; height: number };
 export interface BorderlessEditorDependencies {
   config: TokyoConfigManager;
   getPalette?: () => TokyoNightThemePalette | undefined;
+  getWorkingRows?: () => number;
   renderFullscreenStatus?: (width: number) => string[];
 }
 
@@ -41,7 +42,12 @@ export class BorderlessEditor extends CustomEditor {
   private readonly hideBorder = (border: string) => /[↑↓.]/.test(border) ? SCROLL_BORDER : "";
   private statusRows = Infinity;
   private disposed = false;
-  private mouseLayout?: MouseBounds & { layoutWidth: number; bottomBorder: number; menuOffset: number };
+  private mouseLayout?: MouseBounds & {
+    layoutWidth: number;
+    inputRows: number;
+    inputStart: number;
+    menuStart: number;
+  };
 
   constructor(
     tui: TUI,
@@ -66,13 +72,13 @@ export class BorderlessEditor extends CustomEditor {
         const x = event.x - layout.x;
         const y = event.y - layout.y;
         if (x < 0 || x >= layout.width || y < 0 || y >= layout.height) return undefined;
-        // Pi counts its top border and, before autocomplete, its bottom border.
+        // Input and menu scroll independently inside Pi's two borders.
         return handleMouse({
           ...event,
           x,
-          y: y + (y + 1 >= layout.bottomBorder ? 2 + layout.menuOffset : 1),
+          y: y < layout.inputRows ? layout.inputStart + y : layout.menuStart + y - layout.inputRows,
           width: layout.layoutWidth,
-          height: layout.height + 2 + layout.menuOffset,
+          height: layout.menuStart + layout.height - layout.inputRows,
         });
       };
     }
@@ -134,26 +140,45 @@ export class BorderlessEditor extends CustomEditor {
         (line, index) => index > 0 && (line.length === 0 || line === SCROLL_BORDER),
       );
       if (bottomBorder !== -1) {
-        const input = lines.slice(1, bottomBorder);
-        if (lines[0] === SCROLL_BORDER) hints.set(0, "↑");
-        if (lines[bottomBorder] === SCROLL_BORDER) hints.set(input.length - 1, "↓");
+        let input = lines.slice(1, bottomBorder);
+        let inputOffset = 0;
         let menu = lines.slice(bottomBorder + 1);
         let menuOffset = 0;
         const rows = this.tuiRef.terminal?.rows;
         if (menu.length && Number.isFinite(rows) && rows > 0) {
           // Pi fixes the menu size when it opens. Scroll its rendered window
           // around the selected row without replacing the list on resize.
+          // The fullscreen dock shares space with the transcript, spacer,
+          // frame and loader. Other widgets can use the loader's rows at idle.
           const overhead = isFullscreenTui(this.tuiRef)
-            ? 2 + Number(this.dependencies.config.get().editorFrame) : 0;
-          const available = Math.max(0, Math.floor(rows) - overhead - input.length);
+            ? 2 + Number(this.dependencies.config.get().editorFrame) + Math.max(2, this.dependencies.getWorkingRows?.() ?? 0)
+            : 0;
+          // An active menu still consumes Enter even if all its rows are clipped.
+          // Keep the cursor and one candidate before spending space on context.
+          const budget = Math.max(2, Math.floor(rows) - overhead);
+          if (input.length >= budget) {
+            const cursor = input.findIndex(line => line.includes(CURSOR_MARKER));
+            const inputRows = budget - 1;
+            inputOffset = Math.max(0, cursor - inputRows + 1);
+            input = input.slice(inputOffset, inputOffset + inputRows);
+          }
+          const available = budget - input.length;
           if (menu.length > available) {
             const selected = menu.findIndex((line) => stripVTControlCharacters(line).trimStart().startsWith("→ "));
             menuOffset = Math.max(0, selected - available + 1);
             menu = menu.slice(menuOffset, menuOffset + available);
           }
+          this.statusRows = available - menu.length;
+        }
+        if (inputOffset > 0 || lines[0] === SCROLL_BORDER) hints.set(0, "↑");
+        if (inputOffset + input.length < bottomBorder - 1 || lines[bottomBorder] === SCROLL_BORDER) {
+          hints.set(input.length - 1, "↓");
         }
         lines = [...input, ...menu];
-        this.mouseLayout = { ...origin, width, height: lines.length, layoutWidth, bottomBorder, menuOffset };
+        this.mouseLayout = {
+          ...origin, width, height: lines.length, layoutWidth, inputRows: input.length,
+          inputStart: 1 + inputOffset, menuStart: bottomBorder + 1 + menuOffset,
+        };
       } else {
         lines = lines.slice(1);
       }
@@ -180,7 +205,7 @@ export class BorderlessEditor extends CustomEditor {
       // Rain owns the shared top edge when enabled. Fullscreen also reserves
       // one transcript row and a spacer above the widgets.
       const reserved = (editorFrame && panel ? 1 : 0) + (fullscreen ? 2 : 0);
-      this.statusRows = Math.max(0, Math.floor(rows) - reserved - lines.length);
+      this.statusRows = Math.min(this.statusRows, Math.max(0, Math.floor(rows) - reserved - lines.length));
       if (!fullscreen && lines.length > rows) {
         // Pi scrolls the regular screen to the last row. Limit trailing
         // autocomplete entries when even the editor alone is too tall.
