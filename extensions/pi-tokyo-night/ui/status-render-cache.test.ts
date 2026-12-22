@@ -8,6 +8,7 @@ function makeKey(): StatusRenderCacheKey {
     width: 120,
     theme: {},
     config: {},
+    cwd: "/workspace/project",
     branch: "main",
     thinkingLevel: "high",
     model: {},
@@ -36,17 +37,36 @@ describe("StatusRenderCache", () => {
     expect(build).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["codexUsage", "kimiUsage"])("expires cached %s percentages at the reset deadline", (provider) => {
+    let now = 0;
+    const cache = new StatusRenderCache(1000, () => now);
+    const key = { ...makeKey(), [provider]: {
+      capturedAt: 0,
+      secondary: { usedPercent: 50, windowMinutes: 10080, resetsInSeconds: 0.5 },
+    } };
+    const build = vi.fn(() => ["status"]);
+    const first = cache.render(key, build);
+    now = 499;
+    expect(cache.render(key, build)).toBe(first);
+    now = 500;
+    const expired = cache.render(key, build);
+    expect(expired).not.toBe(first);
+    now = 501;
+    expect(cache.render(key, build)).toBe(expired);
+  });
+
   it("rebuilds when any semantic cache-key input changes", () => {
     const changes: Array<(key: StatusRenderCacheKey) => StatusRenderCacheKey> = [
       (key) => ({ ...key, width: 80 }),
       (key) => ({ ...key, theme: {} }),
       (key) => ({ ...key, config: {} }),
+      (key) => ({ ...key, cwd: "/workspace/other" }),
       (key) => ({ ...key, branch: "feature" }),
       (key) => ({ ...key, thinkingLevel: "low" }),
       (key) => ({ ...key, model: {} }),
       (key) => ({ ...key, leafId: "leaf-2" }),
-      (key) => ({ ...key, codexUsage: {} }),
-      (key) => ({ ...key, kimiUsage: {} }),
+      (key) => ({ ...key, codexUsage: { capturedAt: 0 } }),
+      (key) => ({ ...key, kimiUsage: { capturedAt: 0 } }),
       (key) => ({ ...key, liveUsageRevision: 1 }),
     ];
 

@@ -33,7 +33,7 @@ export interface TokyoConfig {
   panel: boolean;
   /** Show one continuous frame around the Tokyo Night interface surfaces. */
   editorFrame: boolean;
-  /** Show Codex limit in the status bar (requires Pi transport=sse). */
+  /** Show Codex quota captured from provider response headers. */
   codexQuota: boolean;
   /** Show Kimi Code 5h/weekly quota in the status bar (polls the usages API). */
   kimiQuota: boolean;
@@ -111,7 +111,7 @@ export const SETTINGS: SettingDescriptor[] = [
   {
     id: "codexQuota",
     label: "Codex Limit",
-    description: "Show Codex limit in status bar (requires Pi transport=sse)",
+    description: "Show Codex quota captured from provider response headers",
     kind: "toggle",
   },
   {
@@ -196,19 +196,10 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function renameConfigFile(source: string, destination: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await fs.promises.rename(source, destination);
-      return;
-    } catch (error) {
-      const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
-      if (process.platform !== "win32" || delay === undefined || !isRetryableRenameError(error)) {
-        throw error;
-      }
-      await wait(delay);
-    }
-  }
+function parseSettings(content: string, file: string): Record<string, unknown> {
+  const saved: unknown = JSON.parse(content);
+  if (!isRecord(saved)) throw new Error(`${file} must contain an object`);
+  return saved;
 }
 
 function readStatusModules(value: unknown): Readonly<StatusModulesConfig> {
@@ -289,22 +280,26 @@ function buildConfig(saved: Record<string, unknown>): Readonly<TokyoConfig> {
  */
 export class TokyoConfigManager {
   private config: Readonly<TokyoConfig> = freezeConfig({ ...DEFAULT_CONFIG });
+  private lastSaved = this.config;
+  private unreadableFile: typeof TOKYO_CONFIG_FILE | "settings.json" | undefined;
   private writeTail: Promise<void> = Promise.resolve();
+
+  /** Changes stay in memory until a reload can safely read the file again. */
+  get blockedFile() {
+    return this.unreadableFile;
+  }
 
   /** Get the immutable config snapshot. Callers may read properties directly. */
   get(): Readonly<TokyoConfig> {
     return this.config;
   }
 
-  /** Set a config value by key. TypeScript's indexed access types cannot
-   *  narrow `TokyoConfig[keyof TokyoConfig]` for assignment based on
-   *  runtime guards (setting.kind). This method centralizes the necessary
-   *  type escape, keeping external callers type-safe. */
-  set(key: keyof TokyoConfig, value: TokyoConfig[keyof TokyoConfig]): void {
+  /** Replace one setting using the same validation as file-based config. */
+  set<K extends keyof TokyoConfig>(key: K, value: TokyoConfig[K]): void {
     if (!Object.hasOwn(DEFAULT_CONFIG, key)) return;
 
     // Invalid runtime values are reset rather than allowed into the live config.
-    const safeValue = validatedValue(key, value);
+    const safeValue = key === "statusModules" ? readStatusModules(value) : validatedValue(key, value);
     this.config = freezeConfig({
       ...this.config,
       [key]: safeValue,
@@ -325,50 +320,47 @@ export class TokyoConfigManager {
     });
   }
 
-  /** Read the extension-owned config file. Falls back to defaults on error. */
+  /** Reload from disk, discarding any previous session-only changes. */
   async read(errorSink: ExtensionErrorSink = handleExtensionError): Promise<void> {
     await this.writeTail;
+    this.unreadableFile = undefined;
     try {
       const content = fs.readFileSync(getTokyoConfigPath(), "utf-8");
-      const saved: unknown = JSON.parse(content);
-      if (!isRecord(saved)) {
-        throw new Error(`${TOKYO_CONFIG_FILE} must contain an object`);
-      }
-      this.config = buildConfig(saved);
+      this.config = buildConfig(parseSettings(content, TOKYO_CONFIG_FILE));
     } catch (err) {
       if (isMissingFileError(err)) {
         await this.readLegacyAndMigrate(errorSink);
-        return;
+      } else {
+        this.unreadableFile = TOKYO_CONFIG_FILE;
+        errorSink(err, "readTokyoConfig");
       }
-      errorSink(err, "readTokyoConfig");
-      this.config = freezeConfig({ ...DEFAULT_CONFIG });
     }
+    if (this.unreadableFile) this.config = this.lastSaved;
+    else this.lastSaved = this.config;
   }
 
   private async readLegacyAndMigrate(errorSink: ExtensionErrorSink): Promise<void> {
     try {
       const settingsPath = path.join(getAgentDir(), "settings.json");
       const content = fs.readFileSync(settingsPath, "utf-8");
-      const settings: unknown = JSON.parse(content);
-      if (!isRecord(settings)) {
-        throw new Error("settings.json must contain an object");
-      }
-
-      const saved = settings["pi-tokyo-night"];
-      if (!isRecord(saved)) {
+      const saved = parseSettings(content, "settings.json")["pi-tokyo-night"];
+      if (saved === undefined) {
         this.config = freezeConfig({ ...DEFAULT_CONFIG });
         return;
       }
+      if (!isRecord(saved)) throw new Error("pi-tokyo-night settings must contain an object");
 
       this.config = buildConfig(saved);
       if (
         !await this.writeWithErrorContext("migrateLegacyTokyoConfig", errorSink)
       ) return;
     } catch (err) {
-      if (!isMissingFileError(err)) {
+      if (isMissingFileError(err)) {
+        this.config = freezeConfig({ ...DEFAULT_CONFIG });
+      } else {
+        this.unreadableFile = "settings.json";
         errorSink(err, "migrateLegacyTokyoConfig");
       }
-      this.config = freezeConfig({ ...DEFAULT_CONFIG });
     }
   }
 
@@ -402,6 +394,7 @@ export class TokyoConfigManager {
     errorContext: string,
     errorSink: ExtensionErrorSink,
   ): Promise<boolean> {
+    if (this.unreadableFile) return false;
     let temporaryPath: string | undefined;
     try {
       const content = JSON.stringify(snapshot, null, 2);
@@ -415,8 +408,9 @@ export class TokyoConfigManager {
         content,
         "utf-8",
       );
-      await renameConfigFile(temporaryPath, configPath);
+      await this.renameConfigFile(temporaryPath, configPath);
       temporaryPath = undefined;
+      this.lastSaved = snapshot;
       return true;
     } catch (err) {
       if (temporaryPath) {
@@ -428,6 +422,30 @@ export class TokyoConfigManager {
       }
       errorSink(err, errorContext);
       return false;
+    }
+  }
+
+  private async renameConfigFile(source: string, destination: string): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      // The user may be editing the file while Pi is running, even between retries.
+      try {
+        parseSettings(await fs.promises.readFile(destination, "utf8"), TOKYO_CONFIG_FILE);
+      } catch (error) {
+        if (!isMissingFileError(error)) {
+          this.unreadableFile = TOKYO_CONFIG_FILE;
+          throw error;
+        }
+      }
+      try {
+        await fs.promises.rename(source, destination);
+        return;
+      } catch (error) {
+        const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+        if (process.platform !== "win32" || delay === undefined || !isRetryableRenameError(error)) {
+          throw error;
+        }
+        await wait(delay);
+      }
     }
   }
 

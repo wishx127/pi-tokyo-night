@@ -37,6 +37,20 @@ describe("Codex usage store", () => {
     expect(formatStatus(second.getSnapshot()!)).toContain("(2m)");
 
     vi.advanceTimersByTime(121_000);
-    expect(formatStatus(second.getSnapshot()!)).toContain("(0m)");
+    expect(formatStatus(second.getSnapshot()!)).toBe("5h ?");
+  });
+
+  it("distinguishes missing reset times from a reported zero", () => {
+    const store = createCodexUsageStore();
+    const headers = {
+      "x-codex-primary-used-percent": "50",
+      "x-codex-primary-window-minutes": "300",
+      "x-codex-secondary-used-percent": "20",
+      "x-codex-secondary-window-minutes": "10080",
+    };
+    expect(store.captureFromHeaders(headers)).toBe(true);
+    expect(formatStatus(store.getSnapshot()!)).toBe("5h 50% · wk 80%");
+    store.captureFromHeaders({ ...headers, "x-codex-primary-reset-after-seconds": "0" });
+    expect(formatStatus(store.getSnapshot()!)).toBe("5h ? · wk 80%");
   });
 });

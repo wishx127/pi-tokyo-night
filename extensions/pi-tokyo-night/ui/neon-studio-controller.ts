@@ -200,7 +200,8 @@ export class NeonStudioController {
     } catch {
       configSaved = false;
     }
-    if (!configSaved) {
+    const sessionOnly = Boolean(this.config.blockedFile);
+    if (!configSaved && !sessionOnly) {
       this.restoreThemePreview();
       this.safeNotify(
         this.forceClosing
@@ -213,7 +214,7 @@ export class NeonStudioController {
 
     let themeResult: NeonStudioThemeResult = { success: true };
     if (this.forceClosing) {
-      if (configSaved) this.restoreThemePreview();
+      if (configSaved || sessionOnly) this.restoreThemePreview();
     } else if (
       configSaved &&
       (
@@ -246,7 +247,7 @@ export class NeonStudioController {
     } catch {
       return { saved: false, configSaved, closeAttempted: true };
     }
-    return { saved: configSaved && themeResult.success, configSaved, closeAttempted: true };
+    return { saved: (configSaved || sessionOnly) && themeResult.success, configSaved, closeAttempted: true };
   }
 
   private restoreOpeningConfig(): void {

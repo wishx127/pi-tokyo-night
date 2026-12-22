@@ -8,16 +8,11 @@ import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { Text } from "@earendil-works/pi-tui";
 import { readUsageHistory } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
+import { installConsoleBridge } from "./core/console-bridge";
 import { detectTerminalTheme } from "./core/terminal-theme";
 import { observeTerminalRecovery } from "./core/terminal-recovery";
+import { EXT_PREFIX, flushConsoleLogWrites, flushErrorLogWrites } from "./core/error-log";
 import {
-  createTokyoNightErrorSink,
-  flushConsoleLogWrites,
-  installConsoleLogBridge,
-  type ConsoleLogBridge,
-} from "./core/console-bridge";
-import {
-  EXT_PREFIX,
   handleExtensionError,
   isStaleExtensionContextError,
   type ExtensionErrorSink,
@@ -45,7 +40,7 @@ import {
 } from "./ui/neon-studio-controller";
 import {
   buildStatusLines,
-  getAssistantStats,
+  getAssistantProgress,
   invalidateSessionStats,
   type LiveSessionUsage,
 } from "./ui/status-bar";
@@ -68,6 +63,7 @@ import {
   isCodexModel,
   isKimiModel,
   isKimiUsageOriginAllowed,
+  nextQuotaRefreshMs,
   resolveKimiApiKey,
   type KimiUsageStore,
 } from "./usage";
@@ -77,10 +73,8 @@ export type TokyoNightMode = "tui" | "rpc" | "json" | "print";
 type BranchState = {
   cachedBranch: string;
   cacheTime: number;
-  pending: boolean;
-  requestToken: number;
-  requestController: AbortController | undefined;
-  cwd: string | undefined;
+  requestController?: AbortController;
+  unsubscribe?: () => void;
 };
 
 type WorkingPhase = "waiting" | "thinking" | "streaming";
@@ -106,30 +100,30 @@ type SessionUIResources = {
   rainManager: RainAnimationManager | null;
   statusTui: TUI | null;
   renderFullscreenStatus: ((width: number) => string[]) | null;
-  footerOwned: boolean;
-  footerSubscription: { dispose(): void } | null;
+  footer: { data: ReadonlyFooterDataProvider } | null;
 };
 
 type SessionState = {
   generation: number;
+  configWarningShown?: boolean;
   ui: ExtensionUIContext;
   mode: TokyoNightMode;
   hasUI: boolean;
   cwd: string;
   identityKey: string;
   disposed: boolean;
-  footerData: ReadonlyFooterDataProvider | null;
   branch: BranchState;
   resources: SessionUIResources;
   refreshScheduler: RefreshScheduler | undefined;
   renderRecovery: RenderRecoveryCoordinator | undefined;
   terminalRecovery: { dispose(): void } | undefined;
-  codexCountdownRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
+  quotaRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
   working: NativeWorkingState;
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
+  usageRetryTimer?: ReturnType<typeof setTimeout>;
   liveUsage: LiveSessionUsage | undefined;
-  liveUsageBaseline: LiveSessionUsage | undefined;
+  pendingAssistant: { previousCount: number; message?: { responseId?: string; timestamp: number } } | undefined;
   liveUsageFinalizing: boolean;
   liveUsageRevision: number;
   liveUsageReconcileTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -156,10 +150,10 @@ function renderTokyoWorkingFrame(theme: Theme | undefined, elapsedMs: number): s
   return palette?.fg("workingText", glyph) ?? glyph;
 }
 
-const CODEX_COUNTDOWN_REFRESH_MS = 30_000;
 const LIVE_USAGE_RECONCILE_BASE_DELAY_MS = 50;
 const LIVE_USAGE_RECONCILE_MAX_DELAY_MS = 800;
 const LIVE_USAGE_RECONCILE_MAX_ATTEMPTS = 20;
+const USAGE_READ_RETRY_DELAYS_MS = [250, 1000, 3000] as const;
 const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
 const KIMI_POLL_INTERVAL_MS = 60_000;
 const KIMI_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const;
@@ -313,7 +307,6 @@ export function buildStatusWidgetLines(
 export function registerTokyoNightExtension(
   pi: ExtensionAPI,
   dependencies: {
-    installConsoleLogBridge?: typeof installConsoleLogBridge;
     readPiThemeSetting?: typeof readPiThemeSetting;
     writePiThemeSetting?: typeof writePiThemeSetting;
     errorSink?: ExtensionErrorSink;
@@ -323,12 +316,9 @@ export function registerTokyoNightExtension(
 ): void {
   const configManager = new TokyoConfigManager();
   const codexUsageStore = createCodexUsageStore();
-  const installBridge = dependencies.installConsoleLogBridge ?? installConsoleLogBridge;
   const observeRecovery = dependencies.observeTerminalRecovery ?? observeTerminalRecovery;
-  let consoleLogBridge: ConsoleLogBridge | undefined;
-  let consoleBridgeOwnerIdentity: string | undefined;
-  let consoleBridgeOwnerRevision = 0;
-  const errorSink = dependencies.errorSink ?? createTokyoNightErrorSink();
+  const errorSink = dependencies.errorSink ?? handleExtensionError;
+  let consoleOwner: { identityKey: string; release: () => void } | undefined;
   const sessionsByIdentity = new Map<string, SessionState>();
   let activeSession: SessionState | null = null;
   let activeNeonStudio: {
@@ -367,6 +357,20 @@ export function registerTokyoNightExtension(
     `id:${ctx.sessionManager.getSessionId()}|file:${ctx.sessionManager.getSessionFile() ?? ""}`;
   const isCurrent = (session: SessionState): boolean =>
     activeSession === session && !session.disposed && session.generation === generation;
+
+  const warnTemporarySettings = (ctx: ExtensionContext, session?: SessionState): void => {
+    const file = configManager.blockedFile;
+    if (!file || !ctx.hasUI || session?.configWarningShown || (session && !isCurrent(session))) return;
+    try {
+      ctx.ui.notify(
+        `${EXT_PREFIX} Could not read ${file}. Changes apply to this session only. Fix the file and reload Pi.`,
+        "warning",
+      );
+      if (session) session.configWarningShown = true;
+    } catch (error) {
+      if (!isStaleExtensionContextError(error)) errorSink(error, "settings warning");
+    }
+  };
 
   const stopKimiPolling = (): void => {
     if (kimiPollTimer !== undefined) clearInterval(kimiPollTimer);
@@ -420,16 +424,17 @@ export function registerTokyoNightExtension(
     if (configManager.get().statusModules.tokens) requestStatusRenderFor(session);
   };
 
-  const usageIncludesLiveValue = (
-    stats: LiveSessionUsage,
-    baseline: LiveSessionUsage,
-    live: LiveSessionUsage,
-  ): boolean =>
-    stats.input >= baseline.input + live.input &&
-    stats.output >= baseline.output + live.output &&
-    stats.cacheRead >= baseline.cacheRead + live.cacheRead &&
-    stats.cacheWrite >= baseline.cacheWrite + live.cacheWrite &&
-    stats.cost >= baseline.cost + live.cost;
+  // Later message_end hooks can correct tokens and cost downwards. Match the
+  // saved reply, not its estimates. Older hosts may omit the response ID.
+  const replyPersisted = (session: SessionState): boolean => {
+    const pending = session.pendingAssistant;
+    if (!session.liveUsageFinalizing || !pending) return false;
+    const saved = getAssistantProgress(session.context);
+    if (saved.count <= pending.previousCount) return false;
+    const message = pending.message;
+    if (message?.responseId && saved.responseId) return saved.responseId === message.responseId;
+    return message?.timestamp === undefined || saved.timestamp === undefined || saved.timestamp === message.timestamp;
+  };
 
   const clearLiveUsageReconcile = (session: SessionState): void => {
     if (session.liveUsageReconcileTimeout !== undefined) {
@@ -453,7 +458,7 @@ export function registerTokyoNightExtension(
     if (!next) return;
     clearLiveUsageReconcile(session);
     if (!session.liveUsage) {
-      session.liveUsageBaseline = getAssistantStats(session.context);
+      session.pendingAssistant = { previousCount: getAssistantProgress(session.context).count };
     }
     session.liveUsageFinalizing = false;
     if (sameLiveUsage(session.liveUsage, next)) return;
@@ -463,19 +468,16 @@ export function registerTokyoNightExtension(
   };
 
   const reconcileLiveUsage = (session: SessionState): boolean => {
-    const live = session.liveUsage;
-    const baseline = session.liveUsageBaseline;
-    if (!session.liveUsageFinalizing || !live || !baseline) return false;
+    if (!session.liveUsageFinalizing || !session.liveUsage) return false;
 
     // Pi may persist the finalized message without changing the current leaf.
     // Only lifecycle events and bounded retries may re-scan; never animation renders.
     invalidateSessionStats(session.context);
-    const persisted = getAssistantStats(session.context);
-    if (!usageIncludesLiveValue(persisted, baseline, live)) return false;
+    if (!replyPersisted(session)) return false;
 
     clearLiveUsageReconcile(session);
     session.liveUsage = undefined;
-    session.liveUsageBaseline = undefined;
+    session.pendingAssistant = undefined;
     session.liveUsageFinalizing = false;
     session.liveUsageRevision += 1;
     requestStatusRenderFor(session);
@@ -631,84 +633,88 @@ export function registerTokyoNightExtension(
     return true;
   };
 
-  const abortBranch = (branch: BranchState): void => {
-    branch.requestController?.abort();
-    branch.requestController = undefined;
+  const resetBranch = (session: SessionState): void => {
+    // Retire callbacks before releasing the watcher or an in-flight Git lookup.
+    const old = session.branch;
+    session.branch = { cachedBranch: "", cacheTime: 0 };
+    old.requestController?.abort();
+    try { old.unsubscribe?.(); }
+    catch (error) { handleExtensionError(error, "footer branch unsubscribe"); }
   };
-  const syncFooterBranch = (session: SessionState, footerData: ReadonlyFooterDataProvider): void => {
-    if (!isCurrent(session)) return;
-    abortBranch(session.branch);
-    session.branch.pending = false;
-    session.branch.cacheTime = Date.now();
-    try {
-      const branch = footerData.getGitBranch() ?? "";
-      if (branch !== session.branch.cachedBranch) {
-        session.branch.cachedBranch = branch;
-        requestStatusRenderFor(session);
+  const watchFooterBranch = (session: SessionState): void => {
+    resetBranch(session);
+    const { branch } = session;
+    const footerData = session.resources.footer?.data;
+    if (!footerData || !configManager.get().statusModules.git) return;
+    const sync = () => {
+      if (!isCurrent(session) || session.branch !== branch) return;
+      try {
+        const name = footerData.getGitBranch() ?? "";
+        if (name !== branch.cachedBranch) {
+          branch.cachedBranch = name;
+          requestStatusRenderFor(session);
+        }
+      } catch (error) {
+        if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer git branch");
       }
-    } catch (error) {
-      if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer git branch");
-    }
+    };
+    sync();
+    branch.unsubscribe = footerData.onBranchChange(sync);
   };
   const updateBranch = async (session: SessionState): Promise<void> => {
-    if (!isCurrent(session) || session.footerData) return;
+    if (!isCurrent(session) || session.resources.footer) return;
     const currentCwd = session.context.cwd;
     if (session.cwd !== currentCwd) {
       session.cwd = currentCwd;
-      abortBranch(session.branch);
-      session.branch.pending = false;
-      session.branch.cachedBranch = "";
-      session.branch.cacheTime = 0;
-      session.branch.requestToken += 1;
+      resetBranch(session);
     }
-    if (session.branch.pending) return;
+    const { branch } = session;
+    if (branch.requestController) return;
     const now = Date.now();
-    if (now - session.branch.cacheTime < 5000) return;
-    session.branch.pending = true;
-    session.branch.cacheTime = now;
-    const token = ++session.branch.requestToken;
+    if (now - branch.cacheTime < 5000) return;
+    branch.cacheTime = now;
     const controller = new AbortController();
-    session.branch.requestController = controller;
+    branch.requestController = controller;
     try {
       const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
         cwd: session.cwd, timeout: 2000, signal: controller.signal,
       });
-      if (!isCurrent(session) || token !== session.branch.requestToken || session.footerData || result.code !== 0) return;
-      const branch = result.stdout.trim();
-      if (branch !== session.branch.cachedBranch) {
-        session.branch.cachedBranch = branch;
+      if (!isCurrent(session) || session.branch !== branch || result.code !== 0) return;
+      const name = result.stdout.trim();
+      if (name !== branch.cachedBranch) {
+        branch.cachedBranch = name;
         requestStatusRenderFor(session);
       }
     } catch (error) {
       if (!isAbortError(error) && !isStaleExtensionContextError(error)) handleExtensionError(error, "git branch");
     } finally {
-      if (session.branch.requestController === controller) {
-        session.branch.requestController = undefined;
-        session.branch.pending = false;
-      }
+      branch.requestController = undefined;
     }
   };
 
-  const scheduleCodexRefresh = (session: SessionState): void => {
-    const enabled = isCurrent(session) && session.mode === "tui" && session.hasUI &&
-      configManager.get().codexQuota && isCodexModel(activeModel) && codexUsageStore.getSnapshot() !== undefined;
-    if (!enabled) {
-      if (session.codexCountdownRefreshTimeout !== undefined) clearTimeout(session.codexCountdownRefreshTimeout);
-      session.codexCountdownRefreshTimeout = undefined;
-      return;
-    }
-    if (session.codexCountdownRefreshTimeout !== undefined) return;
-    session.codexCountdownRefreshTimeout = setTimeout(() => {
-      session.codexCountdownRefreshTimeout = undefined;
+  const scheduleQuotaRefresh = (session: SessionState): void => {
+    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
+    session.quotaRefreshTimeout = undefined;
+    const config = configManager.get();
+    if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI || !config.statusModules.quota) return;
+    const snapshot = config.codexQuota && isCodexModel(activeModel)
+      ? codexUsageStore.getSnapshot()
+      : canPollKimi(session, session.context.model) ? session.kimiUsageStore.getSnapshot() : undefined;
+    const delay = nextQuotaRefreshMs(snapshot);
+    if (!Number.isFinite(delay)) return;
+    session.quotaRefreshTimeout = setTimeout(() => {
+      session.quotaRefreshTimeout = undefined;
       requestStatusRenderFor(session);
-      scheduleCodexRefresh(session);
-    }, CODEX_COUNTDOWN_REFRESH_MS);
+      scheduleQuotaRefresh(session);
+    }, Math.min(delay, 2_147_483_647));
+    session.quotaRefreshTimeout.unref?.();
   };
 
   const expireKimiSnapshot = (session: SessionState): void => {
     const snapshot = session.kimiUsageStore.getSnapshot();
     if (!snapshot || Date.now() - snapshot.capturedAt < KIMI_SNAPSHOT_MAX_AGE_MS) return;
     session.kimiUsageStore.clearSnapshot();
+    scheduleQuotaRefresh(session);
     requestStatusRenderFor(session);
   };
 
@@ -756,6 +762,7 @@ export function registerTokyoNightExtension(
         kimiNextPollAt = 0;
         kimiFailureLogged = false;
         session.kimiUsageStore.setSnapshot(result.snapshot);
+        scheduleQuotaRefresh(session);
         requestStatusRenderFor(session);
       } else {
         recordKimiFailure(session, new Error(result.error));
@@ -773,7 +780,10 @@ export function registerTokyoNightExtension(
     const model = session?.context.model;
     if (!session || !canPollKimi(session, model)) {
       stopKimiPolling();
-      session?.kimiUsageStore.clearSnapshot();
+      if (session?.kimiUsageStore.getSnapshot()) {
+        session.kimiUsageStore.clearSnapshot();
+        scheduleQuotaRefresh(session);
+      }
       return;
     }
     if (kimiPollTimer !== undefined && kimiPollSession === session && kimiPollModel === model) return;
@@ -827,35 +837,31 @@ export function registerTokyoNightExtension(
     session.renderRecovery?.dispose();
     session.renderRecovery = undefined;
     resetWorking(session);
-    abortBranch(session.branch);
-    session.branch.requestToken += 1;
+    resetBranch(session);
     session.refreshScheduler?.dispose();
-    if (session.codexCountdownRefreshTimeout !== undefined) clearTimeout(session.codexCountdownRefreshTimeout);
-    session.codexCountdownRefreshTimeout = undefined;
+    if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
+    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
+    session.quotaRefreshTimeout = undefined;
     clearLiveUsageReconcile(session);
   };
 
   const teardownSessionUI = (session: SessionState, clearUI: boolean): void => {
     const resources = session.resources;
-    const { rainManager, rainPanel, editor, editorFactory, footerOwned, footerSubscription } = resources;
+    const { rainManager, rainPanel, editor, editorFactory, footer } = resources;
     resources.editor = null;
     resources.editorFactory = null;
     resources.rainPanel = null;
     resources.rainManager = null;
     resources.statusTui = null;
     resources.renderFullscreenStatus = null;
-    resources.footerSubscription = null;
-    resources.footerOwned = false;
-    session.footerData = null;
+    resources.footer = null;
     rainManager?.stop();
     rainPanel?.dispose();
     editor?.dispose();
-    try { footerSubscription?.dispose(); }
-    catch (error) { handleExtensionError(error, "footer subscription teardown"); }
 
     const canClearUI = () => clearUI && session.mode === "tui" && session.hasUI && !activeSession;
     if (!canClearUI()) return;
-    if (footerOwned) {
+    if (footer) {
       try { session.ui.setFooter(undefined); }
       catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "footer teardown"); }
     }
@@ -950,11 +956,25 @@ export function registerTokyoNightExtension(
   const createSessionResources = (session: SessionState): void => {
     const workingLayout = new Text("", 1, 0);
     let measuredWorkingMessage: string | undefined;
+    const measureWorkingRows = (width: number): number => {
+      const message = session.working.lastMessage === undefined
+        ? undefined
+        : session.working.indicatorOwned
+          ? session.working.lastMessage
+          : `⠋ ${session.working.lastMessage}`;
+      if (message !== measuredWorkingMessage) {
+        workingLayout.setText(message ?? "");
+        measuredWorkingMessage = message;
+      }
+      return Math.max(2, 1 + workingLayout.render(width).length);
+    };
     const borderlessDependencies: BorderlessEditorDependencies = {
       config: configManager,
       getPalette: () =>
         session.ui.theme ? createTokyoNightPalette(session.ui.theme) : undefined,
     };
+    let retryLeaf: string | null | undefined;
+    let retryCount = 0;
     const renderStatusLines = (width: number, theme: Theme): string[] => {
       if (!isCurrent(session)) return [];
       const outputWidth = safeTerminalWidth(width);
@@ -967,14 +987,16 @@ export function registerTokyoNightExtension(
       let leafId: string | null | undefined;
       try { leafId = session.context.sessionManager.getLeafId(); }
       catch { leafId = undefined; }
-      const codexUsage = codexUsageStore.getSnapshot();
-      expireKimiSnapshot(session);
-      const kimiUsage = session.kimiUsageStore.getSnapshot();
+      const showQuota = config.statusModules.quota;
+      const codexUsage = showQuota && config.codexQuota ? codexUsageStore.getSnapshot() : undefined;
+      if (showQuota && config.kimiQuota) expireKimiSnapshot(session);
+      const kimiUsage = showQuota && config.kimiQuota ? session.kimiUsageStore.getSnapshot() : undefined;
 
       return session.statusRenderCache.render({
         width: outputWidth,
         theme: theme as object,
         config: config as object,
+        cwd: session.context.cwd,
         branch: session.branch.cachedBranch,
         thinkingLevel,
         model: session.context.model,
@@ -983,7 +1005,7 @@ export function registerTokyoNightExtension(
         kimiUsage,
         liveUsageRevision: session.liveUsageRevision,
       }, () => {
-        void updateBranch(session);
+        if (config.statusModules.git) void updateBranch(session);
         const lines = buildStatusLines(
           statusWidth,
           theme,
@@ -993,10 +1015,25 @@ export function registerTokyoNightExtension(
           configManager,
           codexUsageStore,
           session.kimiUsageStore,
-          session.liveUsageFinalizing && session.liveUsage && session.liveUsageBaseline &&
-            usageIncludesLiveValue(getAssistantStats(session.context), session.liveUsageBaseline, session.liveUsage)
-            ? undefined : session.liveUsage,
+          replyPersisted(session) ? undefined : session.liveUsage,
           session.outputTps ?? session.outputTpsLast,
+          (incomplete) => {
+            // A static panel may not get another frame after a failed read.
+            if (!incomplete || retryLeaf !== leafId) {
+              if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
+              session.usageRetryTimer = undefined;
+              retryLeaf = leafId;
+              retryCount = 0;
+            }
+            const delay = USAGE_READ_RETRY_DELAYS_MS[retryCount];
+            if (!incomplete || delay === undefined || session.usageRetryTimer !== undefined) return;
+            session.usageRetryTimer = setTimeout(() => {
+              session.usageRetryTimer = undefined;
+              retryCount++;
+              requestStatusRenderFor(session);
+            }, delay);
+            session.usageRetryTimer.unref?.();
+          },
         );
         return buildStatusWidgetLines(
           outputWidth,
@@ -1015,6 +1052,7 @@ export function registerTokyoNightExtension(
         keybindings,
         {
           ...borderlessDependencies,
+          getWorkingRows: () => session.working.active ? measureWorkingRows(tui.terminal.columns) : 0,
           renderFullscreenStatus: (width) =>
             session.resources.renderFullscreenStatus?.(width) ?? [],
         },
@@ -1058,16 +1096,7 @@ export function registerTokyoNightExtension(
           const editorRows = surface.render(width).length;
           const statusRows = isFullscreenTui(tui)
             ? 0 : renderStatusLines(width, session.ui.theme).length;
-          const message = session.working.lastMessage === undefined
-            ? undefined
-            : session.working.indicatorOwned
-              ? session.working.lastMessage
-              : `⠋ ${session.working.lastMessage}`;
-          if (message !== measuredWorkingMessage) {
-            workingLayout.setText(message ?? "");
-            measuredWorkingMessage = message;
-          }
-          const workingRows = Math.max(2, 1 + workingLayout.render(width).length);
+          const workingRows = measureWorkingRows(width);
           // One above-widget separator and one history row, plus the loader
           // (including wrapped tool names), must stay below the animated rows.
           return Math.max(0, Math.floor(terminalRows) - editorRows - statusRows - workingRows - 2);
@@ -1087,34 +1116,32 @@ export function registerTokyoNightExtension(
           // Fullscreen composes status inside BorderlessEditor so the host's
           // fixed editor height cannot insert a separator row before it.
           if (isFullscreenTui(tui)) return [];
-          return renderStatusLines(width, session.ui.theme ?? theme);
+          const lines = renderStatusLines(width, session.ui.theme ?? theme);
+          const editor = session.resources.editor;
+          return editor && activeNeonStudio?.session !== session &&
+            session.ui.getEditorComponent() === session.resources.editorFactory
+            ? editor.fitStatusLines(lines)
+            : lines;
         },
         dispose: () => { if (session.resources.statusTui === tui) session.resources.statusTui = null; },
       };
     };
     const footerFactory = (_tui: TUI, _theme: Theme, footerData: ReadonlyFooterDataProvider) => {
-      session.footerData = footerData;
-      session.resources.footerOwned = true;
-      syncFooterBranch(session, footerData);
-      const unsubscribe = footerData.onBranchChange(() => syncFooterBranch(session, footerData));
-      const subscription = {
-        active: true,
-        dispose: () => {
-          if (!subscription.active) return;
-          subscription.active = false;
-          unsubscribe();
-          if (session.resources.footerSubscription === subscription) {
-            session.resources.footerSubscription = null;
-            session.resources.footerOwned = false;
-            session.footerData = null;
-          }
-        },
-      };
-      session.resources.footerSubscription = subscription;
+      const footer = { data: footerData };
+      if (isCurrent(session)) {
+        session.resources.footer = footer;
+        watchFooterBranch(session);
+      }
       return {
-        invalidate: () => session.requestStatusRender?.(),
+        invalidate: () => {
+          if (session.resources.footer === footer) session.requestStatusRender?.();
+        },
         render: () => [],
-        dispose: () => subscription.dispose(),
+        dispose: () => {
+          if (session.resources.footer !== footer) return;
+          session.resources.footer = null;
+          resetBranch(session);
+        },
       };
     };
 
@@ -1199,7 +1226,9 @@ export function registerTokyoNightExtension(
       }
       if (session.outputTps !== undefined) session.outputTpsLast = session.outputTps;
       resetOutputTps(session);
-      if (session.liveUsage) {
+      if (session.pendingAssistant) {
+        // Pi applies later extensions' corrections to this object in place.
+        session.pendingAssistant.message = event.message;
         session.liveUsageFinalizing = true;
         scheduleLiveUsageReconcile(session);
         requestStatusRenderFor(session);
@@ -1207,9 +1236,13 @@ export function registerTokyoNightExtension(
     }
     session.refreshScheduler?.hostWillRender(false);
   });
-  pi.on("turn_end", async (_event, ctx) => {
+  pi.on("turn_end", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
+    // message_end can see an intermediate copy when multiple hooks replace a reply.
+    if (session.pendingAssistant && event.message?.role === "assistant") {
+      session.pendingAssistant.message = event.message;
+    }
     finalizeLiveUsage(session);
   });
   pi.on("tool_execution_start", async (event, ctx) => {
@@ -1236,8 +1269,8 @@ export function registerTokyoNightExtension(
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || !configManager.get().codexQuota || !isCodexModel(ctx.model)) return;
     if (codexUsageStore.captureFromHeaders(event.headers)) {
-      scheduleCodexRefresh(session);
-      requestStatusRenderFor(session);
+      scheduleQuotaRefresh(session);
+      if (configManager.get().statusModules.quota) requestStatusRenderFor(session);
     }
   });
   pi.on("model_select", async (event, ctx) => {
@@ -1248,7 +1281,7 @@ export function registerTokyoNightExtension(
     resetOutputTps(session);
     activeModel = event.model;
     codexUsageStore.clearSnapshot();
-    scheduleCodexRefresh(session);
+    scheduleQuotaRefresh(session);
     refreshKimi();
     requestStatusRenderFor(session);
   });
@@ -1261,21 +1294,17 @@ export function registerTokyoNightExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
-    consoleBridgeOwnerRevision += 1;
     if (isInteractive(ctx)) {
-      consoleLogBridge ??= installBridge();
-      consoleLogBridge.setInteractive(true);
-      consoleBridgeOwnerIdentity = identityKey;
+      consoleOwner = { identityKey, release: installConsoleBridge() };
     } else {
-      consoleLogBridge?.dispose();
-      consoleLogBridge = undefined;
-      consoleBridgeOwnerIdentity = undefined;
+      consoleOwner?.release();
+      consoleOwner = undefined;
     }
     if (!compatibility.supported) {
       if (!compatibilityWarningShown) {
-        const warning = `${EXT_PREFIX} Pi ${compatibility.version} is below the supported minimum ${compatibility.minimum}; interactive UI resources will not be registered.`;
-        if (ctx.hasUI) ctx.ui.notify(warning, "warning");
-        else console.warn(warning);
+        const warning = `Pi ${compatibility.version} is below the supported minimum ${compatibility.minimum}; interactive UI resources will not be registered.`;
+        if (ctx.hasUI) ctx.ui.notify(`${EXT_PREFIX} ${warning}`, "warning");
+        else errorSink(warning, "Pi compatibility");
         compatibilityWarningShown = true;
       }
       return;
@@ -1300,13 +1329,12 @@ export function registerTokyoNightExtension(
       cwd: ctx.cwd,
       identityKey,
       disposed: false,
-      footerData: null,
-      branch: { cachedBranch: "", cacheTime: 0, pending: false, requestToken: 0, requestController: undefined, cwd: undefined },
-      resources: { editorFactory: null, editor: null, rainPanel: null, rainManager: null, statusTui: null, renderFullscreenStatus: null, footerOwned: false, footerSubscription: null },
+      branch: { cachedBranch: "", cacheTime: 0 },
+      resources: { editorFactory: null, editor: null, rainPanel: null, rainManager: null, statusTui: null, renderFullscreenStatus: null, footer: null },
       refreshScheduler: undefined,
       renderRecovery: undefined,
       terminalRecovery: undefined,
-      codexCountdownRefreshTimeout: undefined,
+      quotaRefreshTimeout: undefined,
       working: {
         active: false,
         phase: "waiting",
@@ -1323,7 +1351,7 @@ export function registerTokyoNightExtension(
       kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
       liveUsage: undefined,
-      liveUsageBaseline: undefined,
+      pendingAssistant: undefined,
       liveUsageFinalizing: false,
       liveUsageRevision: 0,
       liveUsageReconcileTimeout: undefined,
@@ -1339,6 +1367,7 @@ export function registerTokyoNightExtension(
     sessionsByIdentity.set(identityKey, session);
     await configManager.read(errorSink);
     if (!isCurrent(session)) return;
+    warnTemporarySettings(ctx, session);
     activeModel = ctx.model;
     modelRegistry = ctx.modelRegistry;
     codexUsageStore.clearSnapshot();
@@ -1386,19 +1415,22 @@ export function registerTokyoNightExtension(
         const savePanel = async () => {
           await sessionRetirement;
           await activeNeonStudio?.controller.pendingClose;
+          if (!activeSession) await configManager.read(errorSink);
           const previousPanel = configManager.get().panel;
           configManager.set("panel", arg === "on");
           const snapshot = configManager.get();
-          if (!await configManager.write(errorSink)) {
+          const saved = await configManager.write(errorSink);
+          if (!saved && !configManager.blockedFile) {
             if (configManager.get() === snapshot) configManager.set("panel", previousPanel);
             if (ctx.hasUI && (!commandSession || isCurrent(commandSession))) {
               ctx.ui.notify("Could not save Tokyo Night panel settings.", "error");
             }
             return;
           }
+          if (!saved) warnTemporarySettings(ctx, commandSession);
           if (!isInteractive(ctx) || !commandSession || !isCurrent(commandSession)) return;
           applyPanelState(commandSession);
-          ctx.ui.notify(`Tokyo Night panel ${arg}`, "info");
+          ctx.ui.notify(`Tokyo Night panel ${arg}${saved ? "" : " (session only)"}`, "info");
         };
         const save = panelSaveTail ? panelSaveTail.then(savePanel, savePanel) : savePanel();
         panelSaveTail = save;
@@ -1607,6 +1639,7 @@ export function registerTokyoNightExtension(
             notify: (message, level) => ctx.ui.notify(message, level),
             onConfigChange: (change: NeonStudioConfigChange) => {
               if (!isCurrent(studioSession)) return;
+              if (change.kind === "status" && change.key === "git") watchFooterBranch(studioSession);
               if (
                 change.kind === "config" &&
                 (
@@ -1618,8 +1651,11 @@ export function registerTokyoNightExtension(
               ) {
                 applyPanelState(studioSession);
               }
-              if (change.kind === "config" && change.key === "codexQuota") {
-                scheduleCodexRefresh(studioSession);
+              if (
+                (change.kind === "config" && change.key === "codexQuota") ||
+                (change.kind === "status" && change.key === "quota")
+              ) {
+                scheduleQuotaRefresh(studioSession);
               }
               if (
                 (change.kind === "config" && change.key === "kimiQuota") ||
@@ -1658,6 +1694,7 @@ export function registerTokyoNightExtension(
           activeNeonStudio.component = studioComponent.current;
           return studioComponent.current;
         });
+        warnTemporarySettings(ctx, studioSession);
       } finally {
         studioComponent.current?.dispose();
         automaticPreviewRevision += 1;
@@ -1680,8 +1717,7 @@ export function registerTokyoNightExtension(
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const identityKey = identityOf(ctx);
-    const shouldDisposeBridge = consoleBridgeOwnerIdentity === identityKey;
-    const bridgeRevision = consoleBridgeOwnerRevision;
+    const owner = consoleOwner;
     try {
       const session = sessionsByIdentity.get(identityKey);
       if (!session) {
@@ -1697,17 +1733,13 @@ export function registerTokyoNightExtension(
     } finally {
       await sessionRetirement;
       await waitForPanelSaves();
-      if (shouldDisposeBridge && bridgeRevision === consoleBridgeOwnerRevision) {
-        consoleLogBridge?.dispose();
-        consoleLogBridge = undefined;
-        consoleBridgeOwnerIdentity = undefined;
+      if (owner?.identityKey === identityKey && owner === consoleOwner) {
+        owner.release();
+        consoleOwner = undefined;
       }
-      await flushConsoleLogWrites();
+      await Promise.all([flushErrorLogWrites(), flushConsoleLogWrites()]);
     }
   });
-
-  // The compatibility check above is diagnostic only. It never selects a
-  // second UI implementation and cannot affect the 0.79+ public API path.
 }
 
 export default registerTokyoNightExtension;

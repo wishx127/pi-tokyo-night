@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as errors from "../core/errors";
 import { RainAnimationManager } from "./rain-manager";
 import { TokyoConfigManager, DEFAULT_CONFIG } from "../core/config";
 import { resolveRainRuntimeProfile } from "./rain-profile";
@@ -10,11 +11,11 @@ import { rainRippleLife } from "./rain-geometry";
 // ---------------------------------------------------------------------------
 function makeConfig(overrides?: Partial<typeof DEFAULT_CONFIG>): TokyoConfigManager {
   const mgr = new TokyoConfigManager();
-  // TokyoConfigManager.get() returns the mutable config directly, so we can
-  // patch individual properties through .set() without touching disk.
   if (overrides) {
     for (const [k, v] of Object.entries(overrides)) {
-      mgr.set(k as keyof typeof DEFAULT_CONFIG, v as boolean | number);
+      const key = k as keyof typeof DEFAULT_CONFIG;
+      mgr.set(key, v);
+      expect(mgr.get()[key]).toEqual(v);
     }
   }
   return mgr;
@@ -727,7 +728,7 @@ describe("RainAnimationManager", () => {
 
   it("one tick advances animation state and calls requestRender exactly once", () => {
     // Use a deterministic Math.random so spawn is predictable.
-    vi.spyOn(Math, "random").mockReturnValue(0.4); // < 0.5 → baseSpawn=3
+    vi.spyOn(Math, "random").mockReturnValue(0.4);
 
     const config = makeConfig({ rainTickMs: 200, maxRainDrops: 25, rainRows: 3 });
     const requestRender = vi.fn();
@@ -812,7 +813,7 @@ describe("RainAnimationManager", () => {
 
   it("does not replace the timer when only density changes", () => {
     vi.spyOn(Math, "random").mockReturnValue(0.4);
-    const config = makeConfig({ rainRows: 20 });
+    const config = makeConfig({ rainRows: 10 });
     const requestRender = vi.fn();
     const mgr = new RainAnimationManager(config, { requestRender });
 
@@ -893,7 +894,7 @@ describe("RainAnimationManager", () => {
 
   // ── 6. setRenderWidth affects spawn range and clipping ────────────────────
 
-  it("setRenderWidth(newWidth) removes a real drop beyond newWidth+4 on the next tick", () => {
+  it("rescales existing drops on resize and keeps them inside the clipping boundary", () => {
     // Start at the manager's initial width (80), then place real drops near
     // the far edge before shrinking the render width.
     vi.spyOn(Math, "random").mockReturnValue(0.99);
@@ -901,7 +902,7 @@ describe("RainAnimationManager", () => {
     const config = makeConfig({
       rainTickMs: 100,
       rainRows: 10,
-      maxRainDrops: 2,
+      maxRainDrops: 15,
     });
     const requestRender = vi.fn();
     const mgr = new RainAnimationManager(config, { requestRender });
@@ -915,15 +916,11 @@ describe("RainAnimationManager", () => {
     expect(farDrop.col).toBeGreaterThan(5 + 4);
 
     mgr.setRenderWidth(5);
+    expect(mgr.getSnapshot().drops[0].col).toBeCloseTo(farDrop.col * 5 / 80);
     vi.advanceTimersByTime(100);
 
     const afterResize = mgr.getSnapshot();
-    // The original row-0 drop would be at (farDrop.col, 1) if it survived;
-    // its col is beyond the real clipping boundary and must be gone.
-    expect(afterResize.drops).not.toContainEqual({
-      col: farDrop.col,
-      row: farDrop.row + 1,
-    });
+    expect(afterResize.drops.length).toBeGreaterThan(0);
     for (const drop of afterResize.drops) {
       expect(drop.col).toBeLessThan(5 + 4);
     }
@@ -1003,7 +1000,7 @@ describe("RainAnimationManager", () => {
     const config = makeConfig({
       rainTickMs: 100,
       rainRows: 10,
-      maxRainDrops: 1,
+      maxRainDrops: 15,
     });
     const requestRender = vi.fn();
     const mgr = new RainAnimationManager(config, { requestRender });
@@ -1029,9 +1026,6 @@ describe("RainAnimationManager", () => {
   it("setRenderWidth limits spawn col range to the new width", () => {
     // We'll use a concrete random value that would place drops beyond a small width
     // if lastWidth were still 80, but within bounds for the new width.
-    // col = floor(random * lastWidth * 0.9) - 2
-    // With lastWidth=10 and random=0.5: floor(0.5 * 10 * 0.9) - 2 = floor(4.5) - 2 = 2
-    // With lastWidth=80 and random=0.5: floor(0.5 * 80 * 0.9) - 2 = floor(36) - 2 = 34
     vi.spyOn(Math, "random").mockReturnValue(0.5);
 
     const config = makeConfig({
@@ -1042,7 +1036,6 @@ describe("RainAnimationManager", () => {
     const requestRender = vi.fn();
     const mgr = new RainAnimationManager(config, { requestRender });
 
-    // start() resets lastWidth to 80; call setRenderWidth AFTER start().
     mgr.start();
     mgr.setRenderWidth(10);
 
@@ -1050,8 +1043,7 @@ describe("RainAnimationManager", () => {
     vi.advanceTimersByTime(100);
 
     const snapshot = mgr.getSnapshot();
-    // With lastWidth=10: spawn col = floor(0.5*10*0.9)-2 = 2.
-    // All spawned drops should be well within the 10+4=14 clip boundary.
+    expect(snapshot.drops.length).toBeGreaterThan(0);
     for (const drop of snapshot.drops) {
       expect(drop.col).toBeLessThan(14);
     }
@@ -1063,7 +1055,7 @@ describe("RainAnimationManager", () => {
 
   it("stale extension context error thrown by requestRender is silently ignored", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const staleError = new Error("This extension instance is stale");
     const requestRender = vi.fn().mockImplementation(() => {
@@ -1073,17 +1065,17 @@ describe("RainAnimationManager", () => {
 
     mgr.start();
 
-    // Must not throw, must stop the stale timer, and must not call console.error.
+    // Must not throw, must stop the stale timer, and must not report a stale context.
     expect(() => vi.advanceTimersByTime(100)).not.toThrow();
     expect(mgr.isRunning).toBe(false);
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
   });
 
-  // ── 7b. Non-stale error is logged via console.error ───────────────────────
+  // ── 7b. Non-stale errors reach the extension log ───────────────────────
 
   it("non-stale render failures stop retries after a bounded number of attempts", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const genericError = new Error("Something went wrong");
     const requestRender = vi.fn().mockImplementation(() => {
@@ -1095,15 +1087,14 @@ describe("RainAnimationManager", () => {
 
     expect(() => vi.advanceTimersByTime(1000)).not.toThrow();
     expect(requestRender).toHaveBeenCalledTimes(3);
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(3);
+    expect(report).toHaveBeenCalledTimes(3);
     expect(mgr.isRunning).toBe(false);
-    // First arg must include the EXT_PREFIX.
-    expect(consoleErrorSpy.mock.calls[0][0]).toContain("[pi-tokyo-night]");
+    expect(report).toHaveBeenCalledWith(genericError, "rain animation render request failed");
   });
 
   it("resets the failure streak after a successful render request", () => {
     const config = makeConfig({ rainTickMs: 100 });
-    const consoleErrorSpy = vi.spyOn(console, "error");
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const requestRender = vi
       .fn()
       .mockImplementationOnce(() => {
@@ -1118,7 +1109,7 @@ describe("RainAnimationManager", () => {
     vi.advanceTimersByTime(400);
 
     expect(requestRender).toHaveBeenCalledTimes(4);
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledTimes(2);
     expect(mgr.isRunning).toBe(true);
     mgr.stop();
   });
@@ -1254,7 +1245,6 @@ describe("RainAnimationManager", () => {
   // subsequent ticks to exceed the old cap — proves tick() reads live.
 
   it("mutating maxRainDrops while running allows drop count to exceed the original cap", () => {
-    // Force Math.random to always be < 0.5 (baseSpawn = 3 branch).
     vi.spyOn(Math, "random").mockReturnValue(0.3);
 
     const oldCap = 5;
@@ -1263,17 +1253,13 @@ describe("RainAnimationManager", () => {
     const config = makeConfig({
       rainTickMs: 100,
       maxRainDrops: oldCap,
-      rainRows: 20,
+      rainRows: 10,
     });
     const requestRender = vi.fn();
     const mgr = new RainAnimationManager(config, { requestRender });
 
     mgr.start();
 
-    // Advance enough ticks to saturate the OLD cap.
-    // With baseSpawn=3, densityRatio=5/25=0.2, spawnCount=ceil(3*0.2)=1 per tick.
-    // 5 ticks should fully fill oldCap=5 drops at row 0-4, then start filtering.
-    // Let's run 20 ticks to be sure we're capped.
     vi.advanceTimersByTime(2000); // 20 ticks
 
     const snapAtOldCap = mgr.getSnapshot();
@@ -1317,20 +1303,8 @@ describe("RainAnimationManager", () => {
     vi.advanceTimersByTime(originalMs);
     expect(requestRender).toHaveBeenCalledTimes(2);
 
-    // Advancing only the DELTA to reach the new interval from the last old-tick
-    // boundary should NOT add an extra tick (the timer is still on the old cadence).
-    // After 2 * originalMs elapsed, advancing by (newMs - 2*originalMs) should
-    // NOT fire a third tick because the old 200 ms timer would have fired twice
-    // already and a third tick is only at 3*200=600ms, not at newMs=1000ms.
-    vi.advanceTimersByTime(newMs - 2 * originalMs); // advance to reach 1000ms mark
-    // At 1000ms from start: oldMs fires at 200, 400, 600, 800, 1000 → 5 ticks total.
-    // The point is: advancing by newMs worth of time from start fires MULTIPLE ticks
-    // at the OLD cadence (every 200ms), NOT just one tick at newMs (1000ms).
-    // The interval in effect is still the OLD one.
-    const callsAt1000ms = requestRender.mock.calls.length;
-    // 1000 / 200 = 5 ticks — much more than the 1 tick you'd see if the interval
-    // had switched to newMs=1000 (which would fire only once at 1000ms).
-    expect(callsAt1000ms).toBe(5);
+    vi.advanceTimersByTime(newMs - 2 * originalMs);
+    expect(requestRender).toHaveBeenCalledTimes(newMs / originalMs);
 
     mgr.stop();
   });

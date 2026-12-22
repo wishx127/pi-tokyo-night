@@ -85,6 +85,79 @@ describe("Tokyo Night theme palette", () => {
     );
   });
 
+  it("uses the light working colors when a theme reports light appearance without it in the name", () => {
+    const palette = createTokyoNightPalette(
+      Object.assign(makeTheme("paper"), { appearance: "light" as const }),
+    );
+    const light = createTokyoNightPalette(makeTheme("tokyo-night-light"));
+
+    expect(palette.fg("workingText", "Work")).toBe(light.fg("workingText", "Work"));
+    expect(palette.workingPulse("Working", 0.5)).toBe(light.workingPulse("Working", 0.5));
+  });
+
+  it.each(["moonlight", "lightning", "studio-light"])("honors a dark appearance for %s", (name) => {
+    const palette = createTokyoNightPalette(Object.assign(makeTheme(name), { appearance: "dark" as const }));
+    const dark = createTokyoNightPalette(makeTheme());
+    for (const role of ["workingText", "workingTextShimmer"] as const) {
+      expect(palette.fg(role, "Waiting")).toBe(dark.fg(role, "Waiting"));
+    }
+    expect(palette.workingPulse("Using tools", 0.5)).toBe(dark.workingPulse("Using tools", 0.5));
+  });
+
+  it.each([
+    ["custom-light", "\x1b[48;2;26;27;38m", "dark"],
+    ["custom-light", "\x1b[48;5;234m", "dark"],
+    ["paper", "\x1b[48;2;230;230;230m", "light"],
+    ["paper", "\x1b[48;5;255m", "light"],
+    ["paper", "\x1b[48;2;178;178;178m", "light"],
+    ["paper", "\x1b[48;5;249m", "light"],
+    ["custom-light", "\x1b[48;5;0m", "light"],
+    ["paper", "\x1b[49m", "dark"],
+  ])("uses the legacy %s background %j before the name", (name, ansi, appearance) => {
+    const palette = createTokyoNightPalette(Object.assign(makeTheme(name), { getBgAnsi: () => ansi }));
+    const expected = createTokyoNightPalette(makeTheme("tokyo-night-" + appearance));
+    expect(palette.fg("workingText", "Working")).toBe(expected.fg("workingText", "Working"));
+  });
+
+  it("only reads the legacy background once and only for surface colors", () => {
+    let reads = 0;
+    const palette = createTokyoNightPalette(Object.assign(makeTheme("paper"), {
+      getBgAnsi: () => { reads++; return "\x1b[48;2;234;234;234m"; },
+      fg: () => "\x1b[38;2;9;121;165m\x1b[39m",
+    }));
+    palette.bg("tokens", "tokens");
+    palette.fg("statusModel", "model");
+    expect(reads).toBe(0);
+    palette.fg("workingText", "Work");
+    palette.workingPulse("Working", 0.25);
+    palette.rainShade?.("rain", 0.5, ".");
+    expect(reads).toBe(1);
+  });
+
+  it("can read the styled background if a legacy theme cannot return the ANSI token", () => {
+    const palette = createTokyoNightPalette(Object.assign(makeTheme("paper"), {
+      getBgAnsi: () => { throw new Error("Missing background token"); },
+      bg: () => "\x1b[48;2;234;234;234m\x1b[49m",
+    }));
+    expect(palette.fg("workingText", "Work")).toBe("\x1b[38;2;86;95;137mWork\x1b[39m");
+  });
+
+  it("keeps working text and rain usable when the legacy background is unavailable", () => {
+    const missing = () => { throw new Error("Missing background token"); };
+    const palette = createTokyoNightPalette(Object.assign(makeTheme("custom-light"), {
+      getBgAnsi: missing, bg: missing, fg: () => "\x1b[38;2;9;121;165m\x1b[39m",
+    }));
+    expect(palette.fg("workingText", "Work")).toBe("\x1b[38;2;86;95;137mWork\x1b[39m");
+    expect(palette.rainShade?.("rain", 0.125, ".")).toBe("\x1b[38;2;198;213;223m.\x1b[39m");
+  });
+
+  it("does not infer a light surface from the middle of a legacy theme name", () => {
+    const working = (name: string) => createTokyoNightPalette(makeTheme(name)).fg("workingText", "Working");
+    expect(working("moonlight")).toBe(working("tokyo-night-dark"));
+    expect(working("lightning")).toBe(working("tokyo-night-dark"));
+    expect(working("custom-light")).toBe(working("tokyo-night-light"));
+  });
+
   it("keeps the original Tokyo Night status chrome palette", () => {
     const palette = createTokyoNightPalette(makeTheme());
 

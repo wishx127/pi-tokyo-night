@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { renderDottedTrendChart } from "./trend-chart";
 
 describe("renderDottedTrendChart", () => {
+  it("scales long series without spreading daily values as function arguments", () => {
+    const values = new Array<number>(150_000).fill(0);
+    values[0] = Infinity;
+    values[values.length - 1] = 100;
+    const chart = renderDottedTrendChart([{ id: "model", values }], 12);
+    expect(chart.yMax).toBe(100);
+    expect(chart.rows[0]!.plot.trimStart()).toHaveLength(1);
+  });
+
   it("returns a visible multi-series chart with maximum, midpoint, and zero Y-axis ticks", () => {
     const chart = renderDottedTrendChart([
       { id: "total", values: [0, 40, 10, 80, 50] },

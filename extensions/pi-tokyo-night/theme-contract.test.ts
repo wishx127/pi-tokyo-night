@@ -204,6 +204,19 @@ describe("theme contract", () => {
     }
   });
 
+  it.each([
+    ["dark", dark],
+    ["light", light],
+  ] as const)("keeps only referenced variables in the %s theme", (_, theme) => {
+    const vars = theme.vars ?? {};
+    const references = new Set([
+      ...Object.values(theme.colors ?? {}),
+      ...Object.values(theme.export ?? {}),
+      ...Object.values(vars),
+    ]);
+    expect(Object.keys(vars).filter((key) => !references.has(key))).toEqual([]);
+  });
+
   it("keeps the original Tokyo Night status and frame chrome stable", () => {
     const palette = createTokyoNightPalette({
       fg: () => "",

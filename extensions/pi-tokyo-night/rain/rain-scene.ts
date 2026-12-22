@@ -1,6 +1,6 @@
 import type { TokyoNightThemePalette } from "../ui/theme-palette";
 import type { RainFrameSnapshot } from "./rain-manager";
-import { rainDrift, rainHorizon, rainLandingRow, rainMoonBounds, rainStarRows, rainVariation, rainVerticalScale, rainWind } from "./rain-geometry";
+import { rainDrift, rainLandingRow, rainMoonBounds, rainStarRows, rainVariation, rainVerticalScale, rainWind } from "./rain-geometry";
 import { rasterizeRainWater } from "./rain-water";
 
 export type RainInk = "rain" | "moon" | "star" | "water" | "ripple";
@@ -30,7 +30,6 @@ export function renderRainScene(
   const cells: Array<Cell | undefined> = new Array(width * rows);
   const time = Number.isFinite(snapshot.time) ? snapshot.time! : 0;
   const wind = snapshot.wind && snapshot.wind > 0 ? snapshot.wind : rainWind(time);
-  const horizon = rainHorizon(rows);
   const starRows = rainStarRows(rows);
   const verticalScale = rainVerticalScale(rows);
   const moon = rainMoonBounds(width, rows);

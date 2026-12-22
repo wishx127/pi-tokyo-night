@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   type ExtensionContext,
@@ -21,6 +22,7 @@ import {
   type TokyoConfigManager,
 } from "../core/config";
 import { handleExtensionError } from "../core/errors";
+import { isUsageCount, sessionUsage, usageSource } from "../analytics/session-usage";
 import { resolveIcons, type StatusIcons } from "./icons";
 import {
   createTokyoNightPalette,
@@ -97,8 +99,9 @@ type CacheUsage = Pick<
 
 type SessionUsageSummary = {
   stats: SessionStats;
-  assistantStats: SessionStats;
+  assistant: { count: number; responseId?: string; timestamp?: number };
   cacheHitRate: number | undefined;
+  incomplete?: boolean;
 };
 
 type StatsCacheEntry = {
@@ -197,40 +200,14 @@ function cacheUsage(value: unknown): CacheUsage | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const usage = value as Partial<CacheUsage>;
   if (
-    typeof usage.input !== "number" || !Number.isFinite(usage.input) ||
-    typeof usage.cacheRead !== "number" || !Number.isFinite(usage.cacheRead) ||
-    typeof usage.cacheWrite !== "number" || !Number.isFinite(usage.cacheWrite)
+    !isUsageCount(usage.input) ||
+    !isUsageCount(usage.cacheRead) ||
+    !isUsageCount(usage.cacheWrite)
   ) return undefined;
   return {
     input: usage.input,
     cacheRead: usage.cacheRead,
     cacheWrite: usage.cacheWrite,
-  };
-}
-
-function sessionUsage(value: unknown): SessionStats | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const usage = value as {
-    input?: unknown;
-    output?: unknown;
-    cacheRead?: unknown;
-    cacheWrite?: unknown;
-    cost?: { total?: unknown };
-  };
-  if (
-    typeof usage.input !== "number" || !Number.isFinite(usage.input) ||
-    typeof usage.output !== "number" || !Number.isFinite(usage.output)
-  ) return undefined;
-  const optionalCount = (candidate: unknown): number =>
-    typeof candidate === "number" && Number.isFinite(candidate)
-      ? candidate
-      : 0;
-  return {
-    input: usage.input,
-    output: usage.output,
-    cacheRead: optionalCount(usage.cacheRead),
-    cacheWrite: optionalCount(usage.cacheWrite),
-    cost: optionalCount(usage.cost?.total),
   };
 }
 
@@ -250,7 +227,7 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     cacheWrite: 0,
     cost: 0,
   };
-  const assistantStats = { ...stats };
+  const assistant: SessionUsageSummary["assistant"] = { count: 0 };
   let cacheReported = false;
   let latestAssistantCacheValid = false;
   let latestRate: number | undefined;
@@ -259,33 +236,26 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
       getEntries?: () => unknown[];
     };
     if (typeof manager.getEntries !== "function") {
-      return { stats, assistantStats, cacheHitRate: undefined };
+      return { stats, assistant, cacheHitRate: undefined };
     }
     const entries = manager.getEntries();
     for (const candidate of entries) {
-      if (typeof candidate !== "object" || candidate === null) continue;
-      const entry = candidate as {
-        type?: unknown;
-        message?: { role?: unknown; usage?: unknown };
-        usage?: unknown;
-      };
-      const assistant =
-        entry.type === "message" && entry.message?.role === "assistant";
-      const rawUsage = entry.type === "message" &&
-          (assistant || entry.message?.role === "toolResult")
-        ? entry.message?.usage
-        : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary")
-          ? entry.usage
-          : undefined;
-      if (rawUsage === undefined) continue;
+      const source = usageSource(candidate);
+      const rawUsage = source?.usage;
+      if (!source || rawUsage === undefined) continue;
+      const isAssistant = source !== candidate && source.role === "assistant";
 
       const totalsUsage = sessionUsage(rawUsage);
       if (totalsUsage) {
         addUsage(stats, totalsUsage);
-        if (assistant) addUsage(assistantStats, totalsUsage);
+        if (isAssistant) {
+          assistant.count++;
+          assistant.responseId = typeof source.responseId === "string" ? source.responseId : undefined;
+          assistant.timestamp = typeof source.timestamp === "number" ? source.timestamp : undefined;
+        }
       }
-      const nativeCacheUsage = cacheUsage(rawUsage);
-      if (assistant) {
+      const nativeCacheUsage = totalsUsage && cacheUsage(rawUsage);
+      if (isAssistant) {
         latestAssistantCacheValid = nativeCacheUsage !== undefined;
         if (!nativeCacheUsage) {
           latestRate = undefined;
@@ -306,11 +276,11 @@ function calculateSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     }
   } catch (error) {
     handleExtensionError(error, "session usage summary");
-    return { stats, assistantStats, cacheHitRate: undefined };
+    return { stats, assistant, cacheHitRate: undefined, incomplete: true };
   }
   return {
     stats,
-    assistantStats,
+    assistant,
     cacheHitRate: latestAssistantCacheValid && cacheReported
       ? latestRate
       : undefined,
@@ -341,7 +311,9 @@ function getSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
     ) return cached.summary;
 
     const summary = calculateSessionSummary(ctx);
-    sessionStatsCache.set(manager, { sessionId, leafId, summary });
+    if (!summary.incomplete) {
+      sessionStatsCache.set(manager, { sessionId, leafId, summary });
+    }
     return summary;
   } catch (error) {
     handleExtensionError(error, "session usage summary cache");
@@ -349,24 +321,13 @@ function getSessionSummary(ctx: ExtensionContext): SessionUsageSummary {
   }
 }
 
-/** Mirror Pi's native Footer calculation for the latest Assistant request. */
-export function getLatestCacheHitRate(
-  ctx: ExtensionContext,
-): number | undefined {
-  return getSessionSummary(ctx).cacheHitRate;
-}
-
 export function invalidateSessionStats(ctx: ExtensionContext): void {
   sessionStatsCache.delete(ctx.sessionManager as unknown as object);
 }
 
 /** Standalone usage can arrive before the live assistant reply is persisted. */
-export function getAssistantStats(ctx: ExtensionContext): LiveSessionUsage {
-  return getSessionSummary(ctx).assistantStats;
-}
-
-export function getSessionStats(ctx: ExtensionContext): LiveSessionUsage {
-  return getSessionSummary(ctx).stats;
+export function getAssistantProgress(ctx: ExtensionContext): SessionUsageSummary["assistant"] {
+  return getSessionSummary(ctx).assistant;
 }
 
 function getActiveBranchAssistantTokens(ctx: ExtensionContext): number {
@@ -435,6 +396,7 @@ const buildSection = (
 
 type StatusLayout = {
   oneLine: string;
+  usageIncomplete: boolean;
   modules: Module[];
   icons: StatusIcons;
   palette: TokyoNightThemePalette;
@@ -625,23 +587,22 @@ function buildStatusLayout(
   liveUsage?: LiveSessionUsage,
   outputTps?: number,
 ): StatusLayout {
-  const icons = resolveIcons(config.get().iconMode);
+  const settings = config.get();
+  const icons = resolveIcons(settings.iconMode);
   const palette = createTokyoNightPalette(theme);
   const statusModules: StatusModulesConfig = {
     ...DEFAULT_STATUS_MODULES,
-    ...(config.get().statusModules ?? {}),
+    ...(settings.statusModules ?? {}),
   };
   const stretchSides = Object.values(statusModules).some((visible) => !visible);
   const getContextUsage = (
     ctx as unknown as { getContextUsage?: ContextUsageGetter }
   ).getContextUsage;
-  const needsSessionStats = statusModules.tokens || statusModules.cost;
-  const sessionStats: LiveSessionUsage = needsSessionStats
-    ? getSessionStats(ctx)
-    : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-  const cacheHitRate = statusModules.tokens
-    ? getLatestCacheHitRate(ctx)
+  const summary = statusModules.tokens || statusModules.cost
+    ? getSessionSummary(ctx)
     : undefined;
+  const sessionStats = summary?.stats ??
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
   const input = sessionStats.input + (liveUsage?.input ?? 0);
   const output = sessionStats.output + (liveUsage?.output ?? 0);
   const cacheRead = sessionStats.cacheRead + (liveUsage?.cacheRead ?? 0);
@@ -657,7 +618,7 @@ function buildStatusLayout(
 
   let maxCtx = 128000;
   if (ctx.model?.contextWindow) maxCtx = ctx.model.contextWindow;
-  let pct: number | null = 0;
+  let pct: number | null = null;
 
   if (statusModules.context && typeof getContextUsage === "function") {
     try {
@@ -727,31 +688,30 @@ function buildStatusLayout(
     });
   }
 
-  // Provider quota usage: Codex via response headers (only when directly
-  // connected to official Codex/GPT), Kimi via polled usages API — both
-  // render through the shared LIMIT module.
+  // Codex-compatible models supply quota headers. Kimi polls its official API.
   const codexModule = buildLimitModule(
-    config.get().codexQuota && isCodexModel(ctx.model)
+    statusModules.quota && settings.codexQuota && isCodexModel(ctx.model)
       ? codexUsageStore?.getSnapshot()
       : undefined,
   );
   const kimiModule = buildLimitModule(
-    config.get().kimiQuota && isKimiUsageOriginAllowed(ctx.model)
+    statusModules.quota && settings.kimiQuota && isKimiUsageOriginAllowed(ctx.model)
       ? kimiUsageStore?.getSnapshot()
       : undefined,
   );
 
   // Build right modules (provider usage, tokens, cost, progress)
   const rightModules: Module[] = [
-    ...(statusModules.quota ? [...codexModule, ...kimiModule] : []),
+    ...codexModule,
+    ...kimiModule,
     ...(statusModules.tokens
       ? [{
-          text: buildDetailedTokenUsage(
+          text: summary?.incomplete ? `${icons.tokens} ? tokens` : buildDetailedTokenUsage(
             input,
             output,
             cacheRead,
             cacheWrite,
-            cacheHitRate,
+            summary?.cacheHitRate,
             icons,
             outputTps,
           ),
@@ -761,7 +721,7 @@ function buildStatusLayout(
       : []),
     ...(statusModules.cost
       ? [{
-          text: `$${fmtCost(cost)}`,
+          text: summary?.incomplete ? "$?" : `$${fmtCost(cost)}`,
           bg: "cost" as const,
           fg: "statusCost" as const,
         }]
@@ -780,6 +740,7 @@ function buildStatusLayout(
   const rightSection = buildSection(rightModules, icons, palette);
 
   return {
+    usageIncomplete: Boolean(summary?.incomplete),
     oneLine: buildWideStatusLine(
       width,
       leftModules,
@@ -834,6 +795,7 @@ export function buildStatusLines(
   kimiUsageStore?: Pick<KimiUsageStore, "getSnapshot">,
   liveUsage?: LiveSessionUsage,
   outputTps?: number,
+  onUsageRead?: (incomplete: boolean) => void,
 ): string[] {
   if (!Number.isFinite(width) || width <= 0) return [];
 
@@ -851,6 +813,7 @@ export function buildStatusLines(
     outputTps,
   );
 
+  onUsageRead?.(layout.usageIncomplete);
   if (visibleWidth(layout.oneLine) <= renderWidth) {
     return [layout.oneLine];
   }
@@ -865,7 +828,30 @@ export function buildStatusLines(
 
 export function shortName(id: string): string {
   if (!id || id === "pi-agent") return "pi-agent";
-  return id.length > 30 ? id.slice(0, 28) + ".." : id;
+  // ConPTY counts the two regional indicators separately and can shift the
+  // next row after a keycap or a variation selector. Only adapt the label.
+  if (process.platform === "win32" && /[\ufe0f\u20e3\p{Regional_Indicator}]/u.test(id)) {
+    id = id
+      .replace(/\p{Regional_Indicator}{2}/gu, flag =>
+        Array.from(flag, c => String.fromCharCode(65 + c.codePointAt(0)! - 0x1f1e6)).join(""))
+      .replace(/([0-9#*])\ufe0f?\u20e3/gu, "$1")
+      .replace(/🏳\ufe0f?\u200d⚧\ufe0f?/gu, "⚧")
+      .replace(/❤\ufe0f/gu, "❤");
+  }
+  // xterm Unicode 11 advances for each skin tone and joined pictograph.
+  // Only split joins whose individual glyphs need more cells than Pi reserves.
+  if (/[\u200d\p{Emoji_Modifier}]/u.test(id)) {
+    id = id
+      .replace(/(\p{Emoji_Modifier_Base})\ufe0f?\p{Emoji_Modifier}/gu, "$1")
+      .replace(/\p{Extended_Pictographic}\ufe0f?(?:\u200d\p{Extended_Pictographic}\ufe0f?)+/gu, (joined) => {
+        const glyphs = joined.replace(/[\u200d\ufe0f]/g, "");
+        if (visibleWidth(glyphs) <= visibleWidth(joined)) return joined;
+        // ConPTY and xterm disagree on narrow components such as the white flag.
+        return glyphs.match(/\p{Emoji_Presentation}/gu)?.join("") ?? glyphs;
+      });
+  }
+  // Keep Pi's truncation resets out of the surrounding Powerline colors.
+  return stripVTControlCharacters(truncateToWidth(id, 30, ".."));
 }
 
 export function shortenPath(p: string): string {

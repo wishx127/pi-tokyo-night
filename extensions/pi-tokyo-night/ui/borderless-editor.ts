@@ -1,8 +1,9 @@
+import { stripVTControlCharacters } from "node:util";
 import {
   CustomEditor,
   type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import type { TokyoConfigManager } from "../core/config";
 import { handleExtensionError } from "../core/errors";
@@ -14,12 +15,19 @@ import {
   renderFrameSegment,
 } from "./frame-layout";
 import type { TokyoNightThemePalette } from "./theme-palette";
+import { BOX } from "./ui-primitives";
 
 const FULLSCREEN_EDITOR_MIN_ROWS = 3;
+// Pi truncates a scroll border to dots at very narrow widths. Keep a
+// zero-width marker until the border's position tells us the direction.
+const SCROLL_BORDER = "\x1b[0m";
+
+type MouseBounds = { x: number; y: number; width: number; height: number };
 
 export interface BorderlessEditorDependencies {
   config: TokyoConfigManager;
   getPalette?: () => TokyoNightThemePalette | undefined;
+  getWorkingRows?: () => number;
   renderFullscreenStatus?: (width: number) => string[];
 }
 
@@ -31,8 +39,15 @@ export interface BorderlessEditorDependencies {
 export class BorderlessEditor extends CustomEditor {
   private readonly dependencies: BorderlessEditorDependencies;
   private readonly tuiRef: TUI;
-  private readonly emptyBorderColor = () => "";
+  private readonly hideBorder = (border: string) => /[↑↓.]/.test(border) ? SCROLL_BORDER : "";
+  private statusRows = Infinity;
   private disposed = false;
+  private mouseLayout?: MouseBounds & {
+    layoutWidth: number;
+    inputRows: number;
+    inputStart: number;
+    menuStart: number;
+  };
 
   constructor(
     tui: TUI,
@@ -44,7 +59,29 @@ export class BorderlessEditor extends CustomEditor {
     super(tui, theme, keybindings, options);
     this.dependencies = dependencies;
     this.tuiRef = tui;
-    this.borderColor = this.emptyBorderColor;
+    this.borderColor = this.hideBorder;
+
+    // Pi 0.80/0.82 have no mouse API. On newer hosts keep Pi in charge of
+    // graphemes, scrolling, text selection and autocomplete.
+    const editor = this as { handleMouse?(event: MouseBounds): unknown };
+    const handleMouse = editor.handleMouse?.bind(this);
+    if (handleMouse) {
+      editor.handleMouse = (event) => {
+        const layout = this.mouseLayout;
+        if (!layout) return handleMouse(event);
+        const x = event.x - layout.x;
+        const y = event.y - layout.y;
+        if (x < 0 || x >= layout.width || y < 0 || y >= layout.height) return undefined;
+        // Input and menu scroll independently inside Pi's two borders.
+        return handleMouse({
+          ...event,
+          x,
+          y: y < layout.inputRows ? layout.inputStart + y : layout.menuStart + y - layout.inputRows,
+          width: layout.layoutWidth,
+          height: layout.menuStart + layout.height - layout.inputRows,
+        });
+      };
+    }
   }
 
   dispose(): void {
@@ -56,51 +93,135 @@ export class BorderlessEditor extends CustomEditor {
   }
 
   render(width: number): string[] {
+    this.statusRows = Infinity;
     try {
       // Pi may copy the default editor appearance into a custom editor after
       // the factory returns. Re-assert the public borderColor field just
       // before rendering without locking its property descriptor.
-      this.borderColor = this.emptyBorderColor;
+      this.borderColor = this.hideBorder;
       const config = this.dependencies.config.get();
       if (width < 10 && config.editorFrame) {
+        const innerWidth = getFrameContentWidth(width, true);
+        const top = config.panel ? 0 : 1;
+        const input = this.renderPiEditor(innerWidth, { x: width >= 2 ? 1 : 0, y: top });
         const lines = renderFrameSegment({
           width,
-          lines: this.extractEditorContentLines(super.render(width)),
+          lines: input.lines,
           frameEnabled: true,
           role: getMainSurfaceFrameRole(config.panel),
           palette: this.dependencies.getPalette?.(),
         });
-        return isFullscreenTui(this.tuiRef)
-          ? this.renderFullscreenDockLines(lines, width)
-          : lines;
+        if (width >= 2) {
+          for (const [row, arrow] of input.hints) {
+            lines[top + row] = lines[top + row].replace(BOX.v, arrow);
+          }
+        }
+        return this.renderDockLines(lines, width);
       }
-      return this.renderFullscreenDockLines(
-        this.renderEditorMode(width),
-        width,
-      );
+      return this.renderDockLines(this.renderEditorMode(width), width);
     } catch (error) {
       handleExtensionError(error, "BorderlessEditor render");
-      const lines = super.render(width);
       return isFullscreenTui(this.tuiRef)
-        ? this.fillFullscreenDockRows(this.extractEditorContentLines(lines), width)
-        : lines;
+        ? this.fillFullscreenDockRows(this.renderPiEditor(width, { x: 0, y: 0 }).lines, width)
+        : this.renderPiEditor(width).lines;
     }
   }
 
-  /**
-   * Pi fullscreen reserves a minimum-height editor dock. Compose Tokyo status
-   * into the same component so the host cannot pad between editor content and
-   * the below-editor status widget.
-   */
-  private renderFullscreenDockLines(lines: string[], width: number): string[] {
-    if (!isFullscreenTui(this.tuiRef)) return lines;
+  private renderPiEditor(width: number, origin?: { x: number; y: number }) {
+    // Pi needs two text columns to wrap a wide grapheme, plus its padding
+    // or a cursor column. Clip only after Pi has computed the wrapped rows.
+    const paddingX = (this as { getPaddingX?: () => number }).getPaddingX?.() ?? 0;
+    const layoutWidth = Math.max(width, 3, 2 * paddingX + 2);
+    let lines = super.render(layoutWidth);
+    const hints = new Map<number, string>();
+    this.mouseLayout = undefined;
+    if (origin && lines.length >= 2) {
+      const bottomBorder = lines.findIndex(
+        (line, index) => index > 0 && (line.length === 0 || line === SCROLL_BORDER),
+      );
+      if (bottomBorder !== -1) {
+        let input = lines.slice(1, bottomBorder);
+        let inputOffset = 0;
+        let menu = lines.slice(bottomBorder + 1);
+        let menuOffset = 0;
+        const rows = this.tuiRef.terminal?.rows;
+        if (menu.length && Number.isFinite(rows) && rows > 0) {
+          // Pi fixes the menu size when it opens. Scroll its rendered window
+          // around the selected row without replacing the list on resize.
+          // The fullscreen dock shares space with the transcript, spacer,
+          // frame and loader. Other widgets can use the loader's rows at idle.
+          const overhead = isFullscreenTui(this.tuiRef)
+            ? 2 + Number(this.dependencies.config.get().editorFrame) + Math.max(2, this.dependencies.getWorkingRows?.() ?? 0)
+            : 0;
+          // An active menu still consumes Enter even if all its rows are clipped.
+          // Keep the cursor and one candidate before spending space on context.
+          const budget = Math.max(2, Math.floor(rows) - overhead);
+          if (input.length >= budget) {
+            const cursor = input.findIndex(line => line.includes(CURSOR_MARKER));
+            const inputRows = budget - 1;
+            inputOffset = Math.max(0, cursor - inputRows + 1);
+            input = input.slice(inputOffset, inputOffset + inputRows);
+          }
+          const available = budget - input.length;
+          if (menu.length > available) {
+            const selected = menu.findIndex((line) => stripVTControlCharacters(line).trimStart().startsWith("→ "));
+            menuOffset = Math.max(0, selected - available + 1);
+            menu = menu.slice(menuOffset, menuOffset + available);
+          }
+          this.statusRows = available - menu.length;
+        }
+        if (inputOffset > 0 || lines[0] === SCROLL_BORDER) hints.set(0, "↑");
+        if (inputOffset + input.length < bottomBorder - 1 || lines[bottomBorder] === SCROLL_BORDER) {
+          hints.set(input.length - 1, "↓");
+        }
+        lines = [...input, ...menu];
+        this.mouseLayout = {
+          ...origin, width, height: lines.length, layoutWidth, inputRows: input.length,
+          inputStart: 1 + inputOffset, menuStart: bottomBorder + 1 + menuOffset,
+        };
+      } else {
+        lines = lines.slice(1);
+      }
+    }
+    if (layoutWidth !== width) lines = lines.map((line) => truncateToWidth(line, width, ""));
+    return { lines, hints };
+  }
+
+  /** Regular mode renders the status widget separately, after the editor. */
+  fitStatusLines(lines: string[]): string[] {
+    if (lines.length <= this.statusRows) return lines;
+    // In the last available row prefer a status line to a decorative edge.
+    if (this.statusRows < 2 || !this.dependencies.config.get().editorFrame) {
+      return lines.slice(0, this.statusRows);
+    }
+    return [...lines.slice(0, this.statusRows - 1), lines[lines.length - 1]];
+  }
+
+  private renderDockLines(lines: string[], width: number): string[] {
+    const fullscreen = isFullscreenTui(this.tuiRef);
+    const rows = this.tuiRef.terminal?.rows;
+    const { editorFrame, panel } = this.dependencies.config.get();
+    if (Number.isFinite(rows) && rows > 0) {
+      // Rain owns the shared top edge when enabled. Fullscreen also reserves
+      // one transcript row and a spacer above the widgets.
+      const reserved = (editorFrame && panel ? 1 : 0) + (fullscreen ? 2 : 0);
+      this.statusRows = Math.min(this.statusRows, Math.max(0, Math.floor(rows) - reserved - lines.length));
+      if (!fullscreen && lines.length > rows) {
+        // Pi scrolls the regular screen to the last row. Limit trailing
+        // autocomplete entries when even the editor alone is too tall.
+        const cursor = lines.findIndex((line) => line.includes(CURSOR_MARKER));
+        if (cursor >= 0) return lines.slice(0, cursor + rows);
+      }
+    }
+    if (!fullscreen || this.statusRows === 0) return lines;
+    // Compose fullscreen status inside Pi's minimum-height editor dock.
     return composeFrameDock({
       width,
       lines,
-      frameEnabled: this.dependencies.config.get().editorFrame,
+      frameEnabled: editorFrame,
       palette: this.dependencies.getPalette?.(),
       renderBottom: () =>
-        this.dependencies.renderFullscreenStatus?.(width) ?? [],
+        this.fitStatusLines(this.dependencies.renderFullscreenStatus?.(width) ?? []),
       recoverLines: () => this.fillFullscreenDockRows(lines, width),
       onBottomError: (error) => {
         handleExtensionError(error, "BorderlessEditor fullscreen status render");
@@ -127,41 +248,31 @@ export class BorderlessEditor extends CustomEditor {
     ];
   }
 
-  private extractEditorContentLines(lines: string[]): string[] {
-    if (lines.length < 2) return lines;
-    const bottomBorderIndex = lines.findIndex(
-      (line, index) => index > 0 && line.length === 0,
-    );
-    return bottomBorderIndex === -1
-      ? lines.slice(1)
-      : [
-          ...lines.slice(1, bottomBorderIndex),
-          ...lines.slice(bottomBorderIndex + 1),
-        ];
-  }
-
   private renderEditorMode(width: number): string[] {
     const config = this.dependencies.config.get();
     const frameEnabled = config.editorFrame;
     const palette = this.dependencies.getPalette?.();
     const promptPrefix = ` ${palette?.fg("prompt", "❯") ?? "❯"} `;
-    const continuationPrefix = " ".repeat(visibleWidth(promptPrefix));
+    const promptWidth = visibleWidth(promptPrefix);
+    const continuationPrefix = " ".repeat(promptWidth);
     const innerWidth = Math.max(
       1,
       getFrameContentWidth(width, frameEnabled),
     );
-    const contentWidth = Math.max(1, innerWidth - visibleWidth(promptPrefix));
-    const lines = super.render(contentWidth);
-    if (lines.length < 2) return lines;
+    const contentWidth = Math.max(1, innerWidth - promptWidth);
+    const { lines, hints } = this.renderPiEditor(contentWidth, {
+      x: promptWidth + (frameEnabled ? 1 : 0),
+      y: frameEnabled && !config.panel ? 1 : 0,
+    });
 
     const result: string[] = [];
-    const contentLines = this.extractEditorContentLines(lines);
-    let first = true;
-    for (const line of contentLines) {
-      const prefix = first ? promptPrefix : continuationPrefix;
+    for (const [row, line] of lines.entries()) {
+      const arrow = hints.get(row);
+      const prefix = arrow
+        ? ` ${palette?.fg("prompt", arrow) ?? arrow} `
+        : row === 0 ? promptPrefix : continuationPrefix;
       const content = truncateToWidth(`${prefix}${line}`, innerWidth);
       result.push(content);
-      first = false;
     }
     return renderFrameSegment({
       width,

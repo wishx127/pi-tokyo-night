@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import * as errors from "./errors";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -195,6 +196,15 @@ describe("TokyoConfigManager validation", () => {
     expect(SETTINGS.some((setting) => setting.id === "statusModules")).toBe(false);
   });
 
+  it("validates and copies a complete statusModules snapshot passed to set()", () => {
+    const manager = new TokyoConfigManager();
+    const modules = { ...DEFAULT_CONFIG.statusModules, git: false, cost: false };
+    manager.set("statusModules", modules);
+    modules.cost = true;
+    expect(manager.get().statusModules).toEqual({ ...DEFAULT_CONFIG.statusModules, git: false, cost: false });
+    expect(Object.isFrozen(manager.get().statusModules)).toBe(true);
+  });
+
   it("loads file-based status module visibility with true defaults", async () => {
     fs.writeFileSync(
       path.join(tempDir, "settings.json"),
@@ -226,6 +236,96 @@ describe("TokyoConfigManager validation", () => {
 });
 
 describe("TokyoConfigManager persistence", () => {
+  it.each(["{unfinished", "", "null", "[]", "false"])(
+    "keeps invalid config %j untouched until a successful reload",
+    async (broken) => {
+      const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+      fs.mkdirSync(path.dirname(configPath));
+      fs.writeFileSync(configPath, broken);
+      const sink = vi.fn();
+      const manager = new TokyoConfigManager();
+      await manager.read(sink);
+      expect(manager.get()).toEqual(DEFAULT_CONFIG);
+      manager.set("panel", false);
+      manager.setStatusModule("cost", false);
+      expect(await manager.write(sink)).toBe(false);
+      expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+      expect(manager.get()).toMatchObject({ panel: false, statusModules: { cost: false } });
+      expect(fs.readFileSync(configPath, "utf8")).toBe(broken);
+      expect(fs.readdirSync(path.dirname(configPath))).toEqual(["pi-tokyo-night.json"]);
+      expect(sink).toHaveBeenCalledOnce();
+
+      await manager.read(sink);
+      expect(manager.get()).toEqual(DEFAULT_CONFIG);
+      fs.writeFileSync(configPath, JSON.stringify({ panel: true, rainRows: 9 }));
+      expect(await manager.write(sink)).toBe(false);
+      await manager.read(sink);
+      expect(manager.blockedFile).toBeUndefined();
+      expect(manager.get()).toMatchObject({ panel: true, rainRows: 9, statusModules: { cost: true } });
+      manager.set("panel", false);
+      expect(await manager.write(sink)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({ panel: false, rainRows: 9 });
+    },
+  );
+
+  it("retains the last loaded settings when reloading an unreadable file", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    const original = JSON.stringify({ editorFrame: false, rainRows: 9 });
+    fs.writeFileSync(configPath, original);
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    await manager.read(sink);
+    vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("access denied"), { code: "EACCES" });
+    });
+    await manager.read(sink);
+    expect(manager.get()).toMatchObject({ editorFrame: false, rainRows: 9 });
+    manager.set("panel", false);
+    expect(await manager.write(sink)).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+    expect(sink).toHaveBeenCalledOnce();
+  });
+
+  it("blocks queued saves when the config is damaged after startup", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, JSON.stringify({ panel: true }));
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    await manager.read(sink);
+    manager.set("panel", false);
+    fs.writeFileSync(configPath, "{unfinished");
+    expect(await Promise.all([manager.write(sink), manager.write(sink)])).toEqual([false, false]);
+    expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+    expect(fs.readFileSync(configPath, "utf8")).toBe("{unfinished");
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual(["pi-tokyo-night.json"]);
+    expect(sink).toHaveBeenCalledOnce();
+  });
+
+  it("does not replace a file damaged during a Windows rename retry", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, "{}");
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    await manager.read(sink);
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      vi.spyOn(fs.promises, "rename").mockImplementationOnce(async () => {
+        fs.writeFileSync(configPath, "{partial");
+        throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+      });
+      expect(await manager.write(sink)).toBe(false);
+      expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+      expect(fs.readFileSync(configPath, "utf8")).toBe("{partial");
+      expect(sink).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(process, "platform", { configurable: true, value: platform });
+    }
+  });
+
   it("reads the committed configuration after an already pending save", async () => {
     const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -397,7 +497,7 @@ describe("TokyoConfigManager persistence", () => {
     vi.spyOn(fs.promises, "rename").mockImplementation(() => {
       throw new Error("rename failed");
     });
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const manager = new TokyoConfigManager();
     await manager.read();
@@ -419,8 +519,8 @@ describe("TokyoConfigManager persistence", () => {
     );
     expect(error).toHaveBeenCalledOnce();
     expect(error).toHaveBeenCalledWith(
-      "[pi-tokyo-night] migrateLegacyTokyoConfig:",
       expect.objectContaining({ message: "rename failed" }),
+      "migrateLegacyTokyoConfig",
     );
   });
 
@@ -448,7 +548,7 @@ describe("TokyoConfigManager persistence", () => {
   });
 
   it("silently falls back to defaults when both config sources are missing", async () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const manager = new TokyoConfigManager();
     manager.set("panel", false);
 
@@ -596,7 +696,7 @@ describe("TokyoConfigManager persistence", () => {
       path.join(tempDir, "settings.json"),
       JSON.stringify({ "pi-tokyo-night": { panel: false } }),
     );
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     const manager = new TokyoConfigManager();
     await manager.read();
@@ -641,15 +741,23 @@ describe("TokyoConfigManager persistence", () => {
     ).toBe(false);
   });
 
-  it("resets to defaults when legacy settings are damaged", async () => {
-    fs.writeFileSync(path.join(tempDir, "settings.json"), "{not json");
-    vi.spyOn(console, "error").mockImplementation(() => {});
+  it("does not shadow unreadable legacy settings with a new dedicated file", async () => {
+    const settingsPath = path.join(tempDir, "settings.json");
+    fs.writeFileSync(settingsPath, "{not json");
+    const sink = vi.fn();
     const manager = new TokyoConfigManager();
-    manager.set("panel", false);
-
-    await manager.read();
-
+    await manager.read(sink);
     expect(manager.get()).toEqual(DEFAULT_CONFIG);
+    manager.set("panel", false);
+    expect(await manager.write(sink)).toBe(false);
+    expect(manager.blockedFile).toBe("settings.json");
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe("{not json");
+    expect(fs.readdirSync(tempDir)).toEqual(["settings.json"]);
+    fs.writeFileSync(settingsPath, JSON.stringify({ "pi-tokyo-night": { rainRows: 9 } }));
+    await manager.read(sink);
+    expect(manager.get()).toMatchObject({ panel: true, rainRows: 9 });
+    expect(manager.blockedFile).toBeUndefined();
+    expect(fs.existsSync(path.join(tempDir, "extensions", "pi-tokyo-night.json"))).toBe(true);
   });
 
   it("retries a transient Windows rename failure", async () => {
@@ -723,7 +831,7 @@ describe("TokyoConfigManager persistence", () => {
     vi.spyOn(fs.promises, "rename").mockImplementation(() => {
       throw new Error("rename failed");
     });
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
 
     expect(await manager.write()).toBe(false);
     expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(original);

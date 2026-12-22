@@ -183,22 +183,23 @@ function timeUnitSeconds(timeUnit: string | undefined): number | undefined {
   }
 }
 
-function secondsUntil(resetTime: unknown): number | undefined {
+function secondsUntil(resetTime: unknown, capturedAt: number): number | undefined {
   const s = asString(resetTime);
   if (!s) return undefined;
   const ms = Date.parse(s);
   if (!Number.isFinite(ms)) return undefined;
-  return Math.max(0, Math.round((ms - Date.now()) / 1000));
+  return Math.max(0, (ms - capturedAt) / 1000);
 }
 
 function toWindow(
   detail: Record<string, unknown>,
   windowMinutes: number,
+  capturedAt: number,
 ): UsageWindow | undefined {
   const limit = asNumber(detail.limit);
   const used = asNumber(detail.used);
-  const reset = secondsUntil(detail.resetTime);
-  if (limit === undefined || used === undefined || limit <= 0 || reset === undefined) {
+  const reset = secondsUntil(detail.resetTime, capturedAt);
+  if (limit === undefined || used === undefined || limit <= 0 || (detail.resetTime != null && reset === undefined)) {
     return undefined;
   }
   return {
@@ -211,6 +212,7 @@ function toWindow(
 export function parseKimiUsage(payload: unknown): UsageSnapshot | undefined {
   const root = asRecord(payload);
   if (!root) return undefined;
+  const capturedAt = Date.now();
 
   // Extra rolling windows — the 300-minute entry is the 5-hour session quota.
   // Pick the shortest window as "primary" (matches Codex primary semantics).
@@ -226,7 +228,7 @@ export function parseKimiUsage(payload: unknown): UsageSnapshot | undefined {
     const unitSeconds = timeUnitSeconds(asString(window.timeUnit));
     if (duration === undefined || unitSeconds === undefined) continue;
     const totalSeconds = duration * unitSeconds;
-    const w = toWindow(detail, Math.max(1, Math.round(totalSeconds / 60)));
+    const w = toWindow(detail, Math.max(1, Math.round(totalSeconds / 60)), capturedAt);
     if (w && totalSeconds < primarySeconds) {
       primary = w;
       primarySeconds = totalSeconds;
@@ -237,14 +239,14 @@ export function parseKimiUsage(payload: unknown): UsageSnapshot | undefined {
   let secondary: UsageWindow | undefined;
   const usage = asRecord(root.usage);
   if (usage) {
-    secondary = toWindow(usage, 10080);
+    secondary = toWindow(usage, 10080, capturedAt);
   }
 
   if (!primary && !secondary) return undefined;
   return {
     ...(primary ? { primary } : {}),
     ...(secondary ? { secondary } : {}),
-    capturedAt: Date.now(),
+    capturedAt,
   };
 }
 

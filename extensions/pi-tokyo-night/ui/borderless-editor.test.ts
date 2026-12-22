@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomEditor, type KeybindingsManager } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import * as errors from "../core/errors";
 import { buildStatusWidgetLines } from "../extension";
 import { renderRainPanelLines } from "../rain/rain-panel";
 import { BorderlessEditor } from "./borderless-editor";
@@ -9,7 +10,15 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 
 const EditorProto = Object.getPrototypeOf(CustomEditor.prototype) as {
   render(width: number): string[];
+  handleMouse(event: ReturnType<typeof mouseEvent>): unknown;
 };
+
+function mouseEvent(x: number, y: number, width: number, height: number, type: "click" | "drag" = "click") {
+  return {
+    type, button: "left", x, y, width, height, screenX: x, screenY: y + 10,
+    shift: false, ctrl: false, alt: false,
+  } as const;
+}
 
 const frameAnsi = "\x1b[38;2;61;53;119m";
 const palette = createTokyoNightPalette({
@@ -34,20 +43,302 @@ function makeEditor(
   editorFrame = true,
   tui: { requestRender: (...args: any[]) => void; mode?: "regular" | "fullscreen" } = { requestRender: vi.fn() },
   renderFullscreenStatus?: (width: number) => string[],
+  paddingX = 0,
 ) {
   const config = { get: vi.fn(() => configShape(panel, editorFrame)) };
   const editor = new BorderlessEditor(
     tui as unknown as TUI,
     {} as EditorTheme,
-    {} as KeybindingsManager,
+    { matches: () => false } as unknown as KeybindingsManager,
     {
       config: config as any,
       getPalette: () => palette,
       renderFullscreenStatus,
     },
+    { paddingX },
   );
-  return { editor, config, tui };
+  return { editor: editor as BorderlessEditor & typeof EditorProto, config, tui };
 }
+
+describe.skipIf(!EditorProto.handleMouse)("BorderlessEditor mouse input", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    // panel, frame, width, padding, click column and row
+    [false, true, 40, 0, 6, 1],
+    [true, true, 40, 1, 7, 0],
+    [false, false, 40, 0, 5, 0],
+    [true, true, 8, 0, 3, 0],
+  ] as const)("maps wide text with panel=%s frame=%s width=%i padding=%i", (panel, frame, width, padding, x, y) => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(panel, frame, tui, undefined, padding);
+    editor.setText("你abc\ndef");
+    const lines = editor.render(width);
+    const event = mouseEvent(x, y, width, lines.length);
+
+    expect(editor.handleMouse(event)).toMatchObject({ handled: true, focus: true });
+    expect(editor.getCursor()).toEqual({ line: 0, col: 1 });
+    expect(editor.handleMouse({ ...event, type: "drag" })).toBeUndefined();
+  });
+
+  it("tracks wrapping after a resize and excludes fullscreen status and frame cells", () => {
+    const tui = { requestRender: vi.fn(), mode: "fullscreen" as const, terminal: { rows: 24 } };
+    const { editor } = makeEditor(false, true, tui, () => ["status", "bottom"]);
+    editor.setText("abcdefgh");
+    editor.render(40);
+    const lines = editor.render(8);
+    editor.handleMouse(mouseEvent(2, 2, 8, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 0, col: 6 });
+    for (const [x, y] of [[0, 1], [7, 1], [3, 0], [3, 3]]) {
+      expect(editor.handleMouse(mouseEvent(x, y, 8, lines.length))).toBeUndefined();
+    }
+    expect(editor.getCursor()).toEqual({ line: 0, col: 6 });
+  });
+
+  it("restores both removed Pi borders for autocomplete without changing screen coordinates", () => {
+    vi.spyOn(EditorProto, "render").mockReturnValue(["", "input", "", "item1", "item2"]);
+    const nativeMouse = vi.spyOn(EditorProto, "handleMouse").mockReturnValue({ handled: true });
+    const { editor } = makeEditor(true, true);
+    const lines = editor.render(40);
+    const event = mouseEvent(6, 1, 40, lines.length);
+    editor.handleMouse(event);
+    expect(nativeMouse).toHaveBeenCalledWith({ ...event, x: 2, y: 3, width: 35, height: 5 });
+  });
+});
+
+describe("BorderlessEditor scroll hints", () => {
+  const text = Array.from({ length: 16 }, (_, row) => "L" + String(row + 1).padStart(2, "0")).join("\n");
+
+  it.each([
+    ["regular", true, 40],
+    ["fullscreen", false, 40],
+    ["regular", true, 8],
+  ] as const)("marks only hidden input in %s (frame=%s, width=%i)", (mode, frame, width) => {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows: 28 } };
+    const { editor } = makeEditor(true, frame, tui);
+    editor.focused = true;
+    editor.setText(text);
+    const render = () => {
+      const lines = editor.render(width);
+      expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+      expect(lines.join("")).toContain(CURSOR_MARKER);
+      return lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    };
+    const last = render();
+    expect(last).toHaveLength(8);
+    expect(last[0]).toContain(width === 8 ? "↑L09" : " ↑ L09");
+    expect(last.join("")).not.toContain("↓");
+
+    for (let i = 0; i < 9; i++) editor.handleInput("\x1b[A");
+    const middle = render();
+    expect(middle[0]).toContain("↑");
+    expect(middle[7]).toContain(width === 8 ? "↓L14" : " ↓ L14");
+
+    for (let i = 0; i < 6; i++) editor.handleInput("\x1b[A");
+    const first = render();
+    expect(first.join("")).not.toContain("↑");
+    expect(first[7]).toContain("↓");
+    expect(first[7]).toContain("L08");
+
+    tui.terminal.rows = 60;
+    const expanded = render();
+    expect(expanded).toHaveLength(16);
+    expect(expanded.join("")).not.toMatch(/[↑↓]/);
+    expect(editor.getText()).toBe(text);
+  });
+
+  it("tracks wrapped rows without adding line breaks to the input", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 8 } };
+    const { editor } = makeEditor(true, true, tui);
+    const input = "中".repeat(24);
+    editor.setText(input);
+    const lines = editor.render(12);
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toContain("↑");
+    expect(editor.render(80).join("")).not.toMatch(/[↑↓]/);
+    expect(editor.getText()).toBe(input);
+  });
+
+  it.skipIf(!EditorProto.handleMouse)("leaves scrolled text click targets in their original columns", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 28 } };
+    const { editor } = makeEditor(true, true, tui);
+    editor.setText(text);
+    const lines = editor.render(40);
+    expect(lines[0]).toContain("↑");
+    expect(editor.handleMouse(mouseEvent(2, 0, 40, lines.length))).toBeUndefined();
+    editor.handleMouse(mouseEvent(5, 0, 40, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 8, col: 1 });
+  });
+});
+
+describe("BorderlessEditor short terminals", () => {
+  function makeCompletingEditor(
+    mode: "regular" | "fullscreen", rows: number, count: number, prefix = "/", getWorkingRows?: () => number,
+  ) {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows } };
+    const editor = new BorderlessEditor(
+      tui as unknown as TUI,
+      { selectList: { selectedText: (text: string) => "\x1b[31m" + text + "\x1b[0m" } } as EditorTheme,
+      { matches: () => false } as unknown as KeybindingsManager,
+      { config: { get: () => configShape(true, true) } as any, getWorkingRows },
+      { autocompleteMaxVisible: count },
+    );
+    const items = Array.from({ length: count }, (_, i) => ({
+      label: "option-" + (i + 1),
+      value: "option-" + (i + 1),
+    }));
+    editor.focused = true;
+    editor.setAutocompleteProvider({
+      getSuggestions: async () => ({ prefix, items }),
+      applyCompletion: (lines, row, _col, item) => ({
+        lines: lines.map((line, index) => index === row ? item.value : line),
+        cursorLine: row, cursorCol: item.value.length,
+      }),
+    });
+    return { editor: editor as BorderlessEditor & typeof EditorProto, tui };
+  }
+
+  it.each([
+    ["regular", 8, 10],
+    ["regular", 4, 5],
+    ["fullscreen", 8, 10],
+  ] as const)("keeps the selected completion visible in %s mode at height %i", async (mode, rows, count) => {
+    const { editor, tui } = makeCompletingEditor(mode, rows, count);
+    editor.handleInput("/");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("option-1"));
+    editor.handleInput("\x1b[A");
+    const compact = editor.render(40);
+    expect(compact.length).toBeLessThanOrEqual(rows - (mode === "fullscreen" ? 3 : 0));
+    expect(compact[0]).toContain(CURSOR_MARKER);
+    expect(compact.at(-1)).toContain("→ option-" + count);
+    tui.terminal.rows = 30;
+    const expanded = editor.render(40).join("");
+    expect(expanded).toContain("option-1 ");
+    expect(expanded).toContain("→ option-" + count);
+    tui.terminal.rows = rows;
+    editor.render(40);
+    if (mode === "fullscreen" && typeof EditorProto.handleMouse === "function") {
+      editor.handleMouse(mouseEvent(6, compact.length - 2, 40, compact.length));
+      expect(editor.getText()).toBe("option-" + (count - 1));
+    } else {
+      editor.handleInput("\t");
+      expect(editor.getText()).toBe("option-" + count);
+    }
+  });
+
+  it.each([
+    ["fullscreen", 8, "first"],
+    ["fullscreen", 8, "last"],
+    ["regular", 4, "last"],
+  ] as const)("keeps the cursor and completion together in %s at height %i on the %s line", async (mode, rows, position) => {
+    const first = position === "first";
+    const { editor, tui } = makeCompletingEditor(mode, 30, 5, first ? "/" : "./");
+    const body = "Row1\nRow2\nRow3\nRow4";
+    editor.setText(first ? "\n" + body : body + "\n./");
+    editor.render(40);
+    if (first) {
+      for (let i = 0; i < 4; i++) editor.handleInput("\x1b[A");
+    }
+    editor.handleInput(first ? "/" : "\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    const draft = editor.getText();
+    tui.terminal.rows = rows;
+    for (const index of [1, 5]) {
+      if (index === 5) editor.handleInput("\x1b[A");
+      const compact = editor.render(40);
+      expect(compact.join("")).toContain(CURSOR_MARKER);
+      expect(compact.join("")).toContain("→ option-" + index);
+      expect(compact.length).toBeLessThanOrEqual(rows - (mode === "fullscreen" ? 3 : 0));
+    }
+    tui.terminal.rows = 30;
+    const expanded = editor.render(40).join("");
+    expect(expanded).toContain("Row1");
+    expect(expanded).toContain("Row4");
+    expect(expanded).toContain("→ option-5");
+    expect(editor.getText()).toBe(draft);
+    tui.terminal.rows = rows;
+    const compact = editor.render(40);
+    if (typeof EditorProto.handleMouse === "function") {
+      editor.handleMouse(mouseEvent(6, compact.findIndex(line => line.includes("→ option-5")), 40, compact.length));
+    } else {
+      editor.handleInput("\t");
+    }
+    expect(editor.getText()).toBe(first ? "option-5\n" + body : body + "\noption-5");
+  });
+
+  it("keeps the selection visible alongside the loader or two rows of widgets", async () => {
+    let workingRows = 2;
+    const { editor } = makeCompletingEditor("fullscreen", 8, 5, "./", () => workingRows);
+    editor.setText("One\nTwo\nThree\nFour\n./");
+    editor.handleInput("\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    editor.handleInput("\x1b[B");
+    for (const [working, available] of [[2, 3], [3, 2], [0, 3]] as const) {
+      workingRows = working;
+      const lines = editor.render(40);
+      expect(lines.slice(0, available).join("")).toContain("→ option-2");
+      expect(lines.join("")).toContain(CURSOR_MARKER);
+    }
+    expect(editor.getText()).toBe("One\nTwo\nThree\nFour\n./");
+  });
+
+  it.skipIf(!EditorProto.handleMouse)("maps clicks to input above a completion after clipping earlier rows", async () => {
+    const { editor, tui } = makeCompletingEditor("fullscreen", 30, 5, "./");
+    editor.setText("Row1\nRow2\nRow3\nRow4\nRow5\n./");
+    editor.handleInput("\t");
+    await vi.waitFor(() => expect(editor.render(40).join("")).toContain("→ option-1"));
+    tui.terminal.rows = 8;
+    const lines = editor.render(40);
+    expect(lines.join("")).toContain("→ option-1");
+    editor.handleMouse(mouseEvent(5, lines.findIndex(line => line.includes(CURSOR_MARKER)), 40, lines.length));
+    expect(editor.getCursor()).toEqual({ line: 5, col: 1 });
+  });
+
+  it.each(["regular", "fullscreen"] as const)("keeps the first edited line visible and restores status on resize in %s mode", (mode) => {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows: 8 } };
+    const status = buildStatusWidgetLines(40, ["model", "path", "tokens", "quota"], true, palette);
+    const { editor } = makeEditor(true, true, tui, () => status);
+    editor.focused = true;
+    editor.setText("Row1\nRow2\nRow3\nRow4\nRow5\nRow6");
+    editor.render(40);
+    for (let i = 0; i < 5; i++) editor.handleInput("\x1b[A");
+    editor.handleInput("X");
+    const dock = () => {
+      const input = editor.render(40);
+      return mode === "regular" ? [...input, ...editor.fitStatusLines(status)] : input;
+    };
+    // Rain owns the top edge. Fullscreen adds a transcript row and a spacer.
+    const reserved = mode === "fullscreen" ? 3 : 1;
+    for (let rows = 5 + reserved; rows <= 12; rows++) {
+      tui.terminal.rows = rows;
+      const lines = dock();
+      expect(lines.length + reserved).toBeLessThanOrEqual(rows);
+      expect(lines.find((line) => line.includes(CURSOR_MARKER))).toContain("Row1X");
+      if (rows === 6 + reserved) expect(lines.at(-1)).toContain("model");
+      if (rows >= 10) expect(lines.at(-1)).toContain("╰");
+    }
+    tui.terminal.rows = 30;
+    expect(dock().slice(-status.length)).toEqual(status);
+    expect(editor.getText()).toBe("Row1X\nRow2\nRow3\nRow4\nRow5\nRow6");
+  });
+
+  it("keeps an active regular editor visible even when its autocomplete list exceeds the screen", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 4 } };
+    const { editor } = makeEditor(true, false, tui);
+    const native = vi.spyOn(EditorProto, "render").mockReturnValue([
+      "", "edit" + CURSOR_MARKER, "", "one", "two", "three", "four", "five",
+    ]);
+    try {
+      const lines = editor.render(40);
+      expect(lines).toHaveLength(4);
+      expect(lines[0]).toContain("edit" + CURSOR_MARKER);
+      expect(lines.at(-1)).toContain("three");
+      expect(editor.fitStatusLines(["status"])).toEqual([]);
+    } finally {
+      native.mockRestore();
+    }
+  });
+});
 
 describe("BorderlessEditor public composition", () => {
   beforeEach(() => {
@@ -161,6 +452,50 @@ describe("BorderlessEditor public composition", () => {
     expect(lines).toHaveLength(1);
   });
 
+  it("wraps typed text inside the narrow frame using Pi's editor layout", () => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(true, true, tui);
+    editor.setText("ABCDEFGH");
+
+    const lines = editor.render(8);
+
+    expect(lines.every((line) => visibleWidth(line) === 8)).toBe(true);
+    expect(lines.join("").replace(/[^A-Z]/g, "")).toBe("ABCDEFGH");
+  });
+
+  it.each([
+    [true, 0, 4], [true, 1, 5], [true, 3, 12],
+    [false, 0, 5], [false, 1, 6],
+  ] as const)("keeps wide text in narrow editors (frame=%s, padding=%i, width=%i)", (frame, padding, width) => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(true, frame, tui, undefined, padding);
+    editor.setText("你好世界");
+
+    const lines = editor.render(width);
+
+    expect(error).not.toHaveBeenCalled();
+    expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+    expect(lines.join("").replace(/[^你好世界]/g, "")).toBe("你好世界");
+    if (frame) expect(lines.every((line) => line.includes("│"))).toBe(true);
+  });
+
+  it("bounds wide text even when no full grapheme fits", () => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    for (const frame of [true, false]) {
+      const { editor } = makeEditor(true, frame, tui);
+      editor.setText("你好世界");
+      for (const width of [1, 2, 3]) {
+        expect(editor.render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
+      }
+    }
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it("keeps the shared top and side edges through the narrow regular fallback", () => {
     const { editor } = makeEditor(
       false,
@@ -207,8 +542,10 @@ describe("BorderlessEditor public composition", () => {
   });
 
   it("keeps fullscreen dock rows framed when status rendering fails", () => {
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    const failure = new Error("status failure");
     const renderFullscreenStatus = vi.fn(() => {
-      throw new Error("status failure");
+      throw failure;
     });
     const { editor } = makeEditor(
       true,
@@ -219,6 +556,7 @@ describe("BorderlessEditor public composition", () => {
 
     const lines = editor.render(40);
 
+    expect(error).toHaveBeenCalledWith(failure, "BorderlessEditor fullscreen status render");
     expect(lines).toHaveLength(4);
     expect(lines).not.toContain("");
     expect(lines.slice(0, -1).every((line) => line.includes("│"))).toBe(true);

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import * as errors from "../core/errors";
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { RainPanelComponent, renderRainPanelLines } from "./rain-panel";
@@ -193,6 +194,31 @@ describe("RainPanelComponent", () => {
     expect(water.some((line) => line.trim() !== "")).toBe(rainRows >= 4);
     expect(water.every((line) => line.slice(16).trim() === "")).toBe(true);
     expect(draw([{ col: 30, row: 0 }, { col: 45, row: 0 }])).toEqual(water);
+  });
+
+  it("keeps reflection work bounded when only the unlit water gets wider", () => {
+    const snapshot = { drops: [], stars: [], time: 1, splashes: [{ col: 7.5, depth: 1, age: 0.65 }] };
+    const sine = vi.spyOn(Math, "sin");
+    try {
+      const narrow = rasterizeRainWater(20, 10, snapshot);
+      const calls = sine.mock.calls.length;
+      sine.mockClear();
+      const wide = rasterizeRainWater(240, 10, snapshot);
+      expect(sine).toHaveBeenCalledTimes(calls);
+      expect(wide).toEqual(narrow);
+    } finally {
+      sine.mockRestore();
+    }
+  });
+
+  it.each([[1, 4], [240, 3], [240, 10]])("keeps wet traces and contacts at the far edge of %ix%i water", (width, rows) => {
+    const col = width - 1, row = rows - 1;
+    const trace = { col, row, light: 0.055 };
+    const draw = (age: number) => rasterizeRainWater(width, rows, {
+      drops: [], stars: [], wetTraces: [trace], splashes: [{ col: col + 0.5, depth: 2, age }],
+    }).at(-1);
+    expect(draw(0)).toEqual({ col, row, glyph: "·", light: 0.5, ink: "ripple" });
+    expect(draw(0.9)).toEqual({ ...trace, glyph: "-", ink: "water" });
   });
 
   it.each([[4, 2], [10, 6]])("flashes at a %i-row landing without leaving a trace from one drop", (rainRows, skyRows) => {
@@ -850,7 +876,7 @@ describe("RainPanelComponent", () => {
 
   it("restores the panel after a render error even if the animation did not change", () => {
     let fail = false;
-    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    const report = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
     const panel = new RainPanelComponent({ requestRender: vi.fn() } as any, {
       config: makeConfig(true) as any,
       rain: { frameRevision: 1, getSnapshot: () => snapshot, setRenderWidth() {} } as any,

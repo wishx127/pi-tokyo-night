@@ -9,7 +9,8 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
+import { sessionUsage, usageSource } from "./session-usage";
 
 export type DashboardRange = 3 | 7 | 30 | "all";
 
@@ -53,26 +54,20 @@ export interface ReadUsageHistoryOptions {
   cachePath?: string | null;
 }
 
-type ParsedUsageRecord = {
-  record: UsageRecord;
-  key?: string;
-};
+type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string };
 
-type CachedUsageRecord = {
-  timestamp: number;
-  provider: string;
-  model: string;
-  tokens: number;
-  key?: string;
-};
-
-type CachedFileState = {
-  size: number;
-  mtimeMs: number;
+type SessionUsage = {
+  sessionId?: string;
+  parentSession?: string;
   records: CachedUsageRecord[];
 };
 
-const USAGE_HISTORY_CACHE_VERSION = 1;
+type CachedFileState = SessionUsage & {
+  size: number;
+  mtimeMs: number;
+};
+
+const USAGE_HISTORY_CACHE_VERSION = 4;
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
 
 export function getUsageHistoryCachePath(agentDir = getAgentDir()): string {
@@ -92,7 +87,7 @@ function dayStartOffset(today: Date, offset: number): number {
   return date.getTime();
 }
 
-/** Summarize directly attributable assistant-message usage by local calendar day. */
+/** Summarize Pi session usage by local calendar day. */
 export function summarizeUsageHistory(
   history: UsageHistory,
   range: DashboardRange,
@@ -176,12 +171,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function finiteNonNegative(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : undefined;
-}
-
 function parseModelIdentity(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim();
@@ -199,69 +188,71 @@ function parseTimestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function parseAssistantUsageEntry(line: string): ParsedUsageRecord | undefined {
-  // Skip the large tool-result and user-content lines that dominate session
-  // histories before parsing JSON. The shape check below rejects false matches.
-  if (!line.includes('"role"') || !line.includes('"assistant"')) return undefined;
-
-  let entry: unknown;
+function parseSessionEntry(line: string, awaitingHeader: boolean): Record<string, unknown> | undefined {
+  // Avoid parsing large results that did not report usage, even on the first line.
+  if (!line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) return undefined;
   try {
-    entry = JSON.parse(line);
+    const entry: unknown = JSON.parse(line);
+    return isRecord(entry) ? entry : undefined;
   } catch {
     return undefined;
   }
-  if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) {
-    return undefined;
-  }
+}
 
-  const message = entry.message;
-  if (message.role !== "assistant" || !isRecord(message.usage)) {
-    return undefined;
-  }
-  const provider = parseModelIdentity(message.provider);
-  const model = parseModelIdentity(message.model);
-  if (!provider || !model) return undefined;
-
-  const input = finiteNonNegative(message.usage.input) ?? 0;
-  const output = finiteNonNegative(message.usage.output) ?? 0;
-  const cacheWrite = finiteNonNegative(message.usage.cacheWrite) ?? 0;
+function parseUsageEntry(entry: Record<string, unknown>): CachedUsageRecord | undefined {
+  const source = usageSource(entry);
+  if (!source) return undefined;
+  const usage = sessionUsage(source.usage);
+  if (!usage) return undefined;
+  const { input, output, cacheWrite } = usage;
   const tokens = input + output + cacheWrite;
-  const timestamp = parseTimestamp(message.timestamp) ?? parseTimestamp(entry.timestamp);
-  if (tokens <= 0 || timestamp === undefined) return undefined;
+  const entryTime = parseTimestamp(entry.timestamp);
+  const messageTime = source !== entry ? parseTimestamp(source.timestamp) : undefined;
+  const timestamp = messageTime ?? entryTime;
+  if (!Number.isFinite(tokens) || tokens <= 0 || timestamp === undefined) return undefined;
 
-  const record = {
-    timestamp,
-    provider,
-    model,
-    tokens,
-  };
-  const id = typeof entry.id === "string" ? entry.id : "";
+  const provider = parseModelIdentity(source.provider);
+  const model = parseModelIdentity(source.model);
+  if ((source.provider && !provider) || (source.model && !model)) return undefined;
+  const kind = entry.type === "usage" && typeof entry.kind === "string"
+    ? "usage:" + entry.kind
+    : source === entry ? entry.type : source.role;
+  const responseId = kind === "assistant" ? parseModelIdentity(source.responseId) : undefined;
+  let replyIdentity: string | undefined;
+  if (kind === "assistant" && provider && model) {
+    // A provider response ID is already part of the key. Otherwise require
+    // both original timestamps and the same Pi-generated parent entry ID.
+    if (responseId) replyIdentity = "response";
+    else if (entryTime && messageTime && typeof entry.parentId === "string" && /^[a-f0-9]{8}$/i.test(entry.parentId)) {
+      replyIdentity = "parent:" + entry.parentId;
+    }
+  }
+
   return {
-    record,
-    ...(id ? { key: `id:${id}` } : {}),
+    timestamp,
+    provider: provider && model ? provider : "",
+    model: provider && model ? model : "Others",
+    tokens,
+    replyIdentity,
+    // A fork may re-chain parentId but preserves the original message and usage.
+    key: typeof entry.id === "string" && entry.id
+      ? JSON.stringify([
+        kind, entry.id, entryTime, timestamp, provider, model, responseId,
+        input, output, usage.cacheRead, cacheWrite,
+      ])
+      : undefined,
   };
 }
 
-const MAX_NON_ASSISTANT_PREFIX_CHARS = 64 * 1024;
-// Normal Pi entries put `role` first. If a differently ordered message object
-// has not exposed that role yet, keep buffering: it may be a valid large
-// assistant response rather than an ignorable tool result.
+const LARGE_ENTRY_PREFIX_CHARS = 64 * 1024;
+// A nested message in tool details cannot identify the role of the outer
+// message. Discard only unambiguous prefixes, before any nested object.
 const DIRECT_MESSAGE_ROLE_PATTERN =
-  /"message"\s*:\s*\{\s*"role"\s*:\s*"([^"\\]*)"/;
-const MESSAGE_OBJECT_PATTERN = /"message"\s*:\s*\{/;
+  /^\s*\{[^{}]*"message"\s*:\s*\{\s*"role"\s*:\s*"([^"\\]*)"/;
 
 function shouldDiscardLargeLine(line: string): boolean {
   const directRole = DIRECT_MESSAGE_ROLE_PATTERN.exec(line)?.[1];
-  if (directRole !== undefined) return directRole !== "assistant";
-  return !MESSAGE_OBJECT_PATTERN.test(line);
-}
-
-function appendUsageRecord(
-  line: string,
-  records: ParsedUsageRecord[],
-): void {
-  const parsed = parseAssistantUsageEntry(line);
-  if (parsed) records.push(parsed);
+  return directRole !== undefined && directRole !== "assistant" && directRole !== "toolResult";
 }
 
 async function collectSessionFiles(
@@ -286,17 +277,17 @@ async function collectSessionFiles(
       }
     }
   } catch (error) {
-    if (required) throw error;
+    if (required && !(isRecord(error) && error.code === "ENOENT")) throw error;
     // Skip unreadable nested directories and continue with the rest of history.
   }
 }
 
 async function readSessionFile(
   filePath: string,
-  records: ParsedUsageRecord[],
   signal?: AbortSignal,
-): Promise<boolean> {
-  if (signal?.aborted) return false;
+): Promise<SessionUsage | undefined> {
+  if (signal?.aborted) return undefined;
+  const session: SessionUsage = { records: [] };
 
   let stream: ReturnType<typeof createReadStream> | undefined;
   const abortStream = (): void => {
@@ -307,15 +298,17 @@ async function readSessionFile(
     stream = createReadStream(filePath, { encoding: "utf8" });
     if (signal?.aborted) {
       stream.destroy();
-      return false;
+      return undefined;
     }
     let line = "";
     let discardLine = false;
+    let awaitingHeader = true;
     const appendChunk = (chunk: string): void => {
       if (discardLine) return;
+      const prefixLength = line.length;
       line += chunk;
       if (
-        line.length >= MAX_NON_ASSISTANT_PREFIX_CHARS &&
+        prefixLength < LARGE_ENTRY_PREFIX_CHARS && line.length >= LARGE_ENTRY_PREFIX_CHARS &&
         shouldDiscardLargeLine(line)
       ) {
         line = "";
@@ -324,7 +317,18 @@ async function readSessionFile(
     };
     const finishLine = (): void => {
       if (!discardLine) {
-        appendUsageRecord(line, records);
+        const entry = parseSessionEntry(line, awaitingHeader);
+        if (entry) {
+          if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
+            session.sessionId = entry.id;
+            if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
+          }
+          awaitingHeader = false;
+          const parsed = parseUsageEntry(entry);
+          if (parsed) session.records.push(parsed);
+        }
+      } else {
+        awaitingHeader = false;
       }
       line = "";
       discardLine = false;
@@ -333,7 +337,7 @@ async function readSessionFile(
     for await (const chunk of stream) {
       if (signal?.aborted) {
         stream.destroy();
-        return false;
+        return undefined;
       }
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       let offset = 0;
@@ -350,13 +354,13 @@ async function readSessionFile(
     }
     if (line.length > 0 && !signal?.aborted) finishLine();
   } catch {
-    // A concurrently deleted or malformed session must not prevent the
-    // remaining local history from rendering.
+    // Do not cache an empty or partial read under an unchanged fingerprint.
+    return undefined;
   } finally {
     signal?.removeEventListener("abort", abortStream);
     stream?.destroy();
   }
-  return !signal?.aborted;
+  return signal?.aborted ? undefined : session;
 }
 
 function isCachedUsageRecord(value: unknown): value is CachedUsageRecord {
@@ -369,7 +373,8 @@ function isCachedUsageRecord(value: unknown): value is CachedUsageRecord {
     typeof record.provider === "string" &&
     typeof record.model === "string" &&
     typeof record.tokens === "number" && Number.isFinite(record.tokens) &&
-    (record.key === undefined || typeof record.key === "string")
+    (record.key === undefined || typeof record.key === "string") &&
+    (record.replyIdentity === undefined || typeof record.replyIdentity === "string")
   );
 }
 
@@ -398,6 +403,8 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     if (
       typeof entry.size !== "number" || !Number.isFinite(entry.size) ||
       typeof entry.mtimeMs !== "number" || !Number.isFinite(entry.mtimeMs) ||
+      (entry.sessionId !== undefined && typeof entry.sessionId !== "string") ||
+      (entry.parentSession !== undefined && typeof entry.parentSession !== "string") ||
       !Array.isArray(entry.records) || !entry.records.every(isCachedUsageRecord)
     ) {
       continue;
@@ -405,6 +412,8 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     cache.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      sessionId: entry.sessionId,
+      parentSession: entry.parentSession,
       records: entry.records,
     });
   }
@@ -458,17 +467,6 @@ async function saveUsageHistoryCache(
   }
 }
 
-function cacheRecords(records: readonly ParsedUsageRecord[]): CachedUsageRecord[] {
-  return records.map(({ record, key }) => ({ ...record, ...(key ? { key } : {}) }));
-}
-
-function cachedRecords(records: readonly CachedUsageRecord[]): ParsedUsageRecord[] {
-  return records.map(({ timestamp, provider, model, tokens, key }) => ({
-    record: { timestamp, provider, model, tokens },
-    ...(key ? { key } : {}),
-  }));
-}
-
 function cacheFingerprint(metadata: { size: number; mtimeMs: number }): {
   size: number;
   mtimeMs: number;
@@ -479,20 +477,98 @@ function cacheFingerprint(metadata: { size: number; mtimeMs: number }): {
   };
 }
 
-function dedupeUsageRecords(records: readonly ParsedUsageRecord[]): UsageRecord[] {
-  const seen = new Set<string>();
-  const result: UsageRecord[] = [];
-  for (const entry of records) {
-    if (entry.key !== undefined) {
-      if (seen.has(entry.key)) continue;
-      seen.add(entry.key);
+function sessionPath(filePath: string): string {
+  return /^[a-z]:[\\/]|^[/\\]{2}/i.test(filePath)
+    ? win32.normalize(filePath).toLowerCase()
+    : posix.normalize(filePath);
+}
+
+function dedupeUsageRecords(sessions: Map<string, SessionUsage>): UsageRecord[] {
+  // A reimported parent may have a new filename. Only trust the ID in a
+  // missing Pi path if a session header confirms it.
+  const byId = new Map<string, string>();
+  for (const [path, { sessionId }] of sessions) {
+    if (sessionId?.trim()) byId.set(sessionId, path);
+  }
+
+  // /import preserves the session ID even when Pi renames the file. Connect
+  // every copy's ancestry before counting any messages, regardless of scan order.
+  const parents = new Map<string, string>();
+  const missingParents = new Set<string>();
+  function rootOf(path: string): string {
+    const id = sessions.get(path)?.sessionId;
+    let root = id?.trim() ? `id:${id}` : path;
+    const chain: string[] = [];
+    while (parents.has(root)) {
+      chain.push(root);
+      root = parents.get(root)!;
     }
-    result.push(entry.record);
+    for (const key of chain) parents.set(key, root);
+    return root;
+  }
+
+  for (const [path, { parentSession }] of sessions) {
+    if (!parentSession) continue;
+    const target = sessionPath(win32.isAbsolute(parentSession)
+      ? parentSession
+      : resolve(dirname(path), parentSession.replaceAll("\\", "/")));
+    const match = /^\d{4}-\d\d-\d\dt\d\d-\d\d-\d\d-\d{3}z_(.+)\.jsonl$/i.exec(win32.basename(parentSession));
+    const parent = !sessions.has(target) && match ? byId.get(match[1]) ?? target : target;
+    if (!sessions.has(parent)) missingParents.add(parent);
+    const source = rootOf(path);
+    const destination = rootOf(parent);
+    if (source !== destination) parents.set(source, destination);
+  }
+
+  // A missing intermediate fork can split a family. Only an identified assistant
+  // reply can reconnect it, and all matches must agree on one intact source.
+  const knownRecords = new Map<string, { root: string; identity?: string } | null>();
+  const origins = new Map<string, string | null>();
+  if (missingParents.size) {
+    for (const [path, session] of sessions) {
+      const root = rootOf(path);
+      if (!session.sessionId?.trim() || missingParents.has(root)) continue;
+      for (const { key, replyIdentity } of session.records) {
+        if (!key) continue;
+        const known = knownRecords.get(key);
+        if (known === undefined) knownRecords.set(key, { root, identity: replyIdentity });
+        else if (known && (known.root !== root || known.identity !== replyIdentity)) knownRecords.set(key, null);
+      }
+    }
+    for (const [path, session] of sessions) {
+      const orphan = rootOf(path);
+      if (!missingParents.has(orphan)) continue;
+      for (const { key, replyIdentity } of session.records) {
+        if (!key || !replyIdentity) continue;
+        const known = knownRecords.get(key);
+        if (known === undefined || (known && known.identity !== replyIdentity)) continue;
+        const previous = origins.get(orphan);
+        if (known && previous === undefined) origins.set(orphan, known.root);
+        else if (!known || previous !== known.root) origins.set(orphan, null);
+      }
+    }
+  }
+  const groups = new Map<string, Set<string>>();
+  const result: UsageRecord[] = [];
+  for (const [filePath, session] of sessions) {
+    const source = rootOf(filePath);
+    const origin = origins.get(source);
+    const seen = groups.get(source) ?? new Set<string>();
+    groups.set(source, seen);
+
+    for (const { key, timestamp, provider, model, tokens } of session.records) {
+      if (key) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (origin && knownRecords.get(key)?.root === origin) continue;
+      }
+      result.push({ timestamp, provider, model, tokens });
+    }
   }
   return result;
 }
 
-/** Read directly attributable assistant usage from every local Pi session. */
+/** Read reported usage from every local Pi session. */
 export async function readUsageHistory(
   options: ReadUsageHistoryOptions = {},
 ): Promise<UsageHistory | null> {
@@ -512,7 +588,7 @@ export async function readUsageHistory(
 
   files.sort();
   const current = new Map<string, CachedFileState>();
-  const uncachedRecords: ParsedUsageRecord[] = [];
+  const sessions = new Map<string, SessionUsage>();
   const scannedFiles = new Set<string>();
   let dirty = false;
 
@@ -528,29 +604,27 @@ export async function readUsageHistory(
     scannedFiles.add(filePath);
 
     const cached = previous.get(filePath);
+    const path = sessionPath(resolve(filePath));
     if (cached && cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
       current.set(filePath, cached);
+      sessions.set(path, cached);
       continue;
     }
 
     dirty = true;
-    const parsed: ParsedUsageRecord[] = [];
-    const completed = await readSessionFile(filePath, parsed, options.signal);
-    if (!completed || options.signal?.aborted) return null;
+    const parsed = await readSessionFile(filePath, options.signal);
+    if (options.signal?.aborted) return null;
+    if (!parsed) continue;
+    sessions.set(path, parsed);
 
     try {
       const after = cacheFingerprint(await stat(filePath));
       if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
-        current.set(filePath, {
-          ...before,
-          records: cacheRecords(parsed),
-        });
-        continue;
+        current.set(filePath, { ...before, ...parsed });
       }
     } catch {
       // A live append or deletion remains usable for this view, but is not cached.
     }
-    uncachedRecords.push(...parsed);
   }
 
   for (const filePath of previous.keys()) {
@@ -564,12 +638,8 @@ export async function readUsageHistory(
     if (options.signal?.aborted) return null;
   }
 
-  const parsedRecords = [
-    ...Array.from(current.values()).flatMap((state) => cachedRecords(state.records)),
-    ...uncachedRecords,
-  ];
   return {
-    records: dedupeUsageRecords(parsedRecords),
+    records: dedupeUsageRecords(sessions),
     collectedAt: now.getTime(),
   };
 }
