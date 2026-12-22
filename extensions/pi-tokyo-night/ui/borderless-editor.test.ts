@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomEditor, type KeybindingsManager } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
 import * as errors from "../core/errors";
 import { buildStatusWidgetLines } from "../extension";
 import { renderRainPanelLines } from "../rain/rain-panel";
 import { BorderlessEditor } from "./borderless-editor";
 import { createTokyoNightPalette } from "./theme-palette";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+
+vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
+  const tui = await importOriginal<typeof import("@earendil-works/pi-tui")>();
+  return { ...tui, truncateToWidth: vi.fn(tui.truncateToWidth) };
+});
 
 const EditorProto = Object.getPrototypeOf(CustomEditor.prototype) as {
   render(width: number): string[];
@@ -172,15 +177,47 @@ describe("BorderlessEditor scroll hints", () => {
 });
 
 describe("BorderlessEditor short terminals", () => {
+  it("rechecks wrapping after a live paste marker becomes ordinary text", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 35 } };
+    const { editor, config } = makeEditor(true, true, tui);
+    config.get.mockReturnValue(config.get());
+    editor.setText("x".repeat(14));
+    editor.handleInput("\x1b[200~" + "y".repeat(1001) + "\x1b[201~");
+    editor.insertTextAtCursor("z".repeat(20));
+    editor.render(40);
+    editor.setText(editor.getText());
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+  });
+
+  it("measures the actual fullscreen dock through mode switches and status failures", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 6 }, mode: "regular" as "regular" | "fullscreen" };
+    const status = vi.fn(() => ["model", "usage", "context", "bottom"]);
+    const { editor, config } = makeEditor(true, true, tui, status);
+    config.get.mockReturnValue(config.get());
+    editor.render(40);
+    tui.mode = "fullscreen";
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    status.mockReturnValue(["status"]);
+    expect(editor.measureRows(40)).toBe(2);
+    const error = vi.spyOn(errors, "handleExtensionError").mockImplementation(() => {});
+    try {
+      status.mockImplementation(() => { throw new Error("status failed"); });
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   function makeCompletingEditor(
     mode: "regular" | "fullscreen", rows: number, count: number, prefix = "/", getWorkingRows?: () => number,
   ) {
     const tui = { requestRender: vi.fn(), mode, terminal: { rows } };
+    const config = configShape(true, true);
     const editor = new BorderlessEditor(
       tui as unknown as TUI,
       { selectList: { selectedText: (text: string) => "\x1b[31m" + text + "\x1b[0m" } } as EditorTheme,
       { matches: () => false } as unknown as KeybindingsManager,
-      { config: { get: () => configShape(true, true) } as any, getWorkingRows },
+      { config: { get: () => config } as any, getWorkingRows },
       { autocompleteMaxVisible: count },
     );
     const items = Array.from({ length: count }, (_, i) => ({
@@ -197,6 +234,16 @@ describe("BorderlessEditor short terminals", () => {
     });
     return { editor: editor as BorderlessEditor & typeof EditorProto, tui };
   }
+
+  it("accounts for an async completion menu opening without another edit", async () => {
+    const { editor } = makeCompletingEditor("regular", 24, 5);
+    editor.handleInput("/");
+    expect(editor.measureRows(40)).toBe(1);
+    await vi.waitFor(() => expect(editor.measureRows(40)).toBeGreaterThan(1));
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    editor.handleInput("\x1b");
+    expect(editor.measureRows(40)).toBe(1);
+  });
 
   it.each([
     ["regular", 8, 10],
@@ -350,6 +397,20 @@ describe("BorderlessEditor public composition", () => {
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it("keeps a fitted prompt and cursor intact without re-truncating the input", () => {
+    vi.mocked(EditorProto.render).mockRestore();
+    const tui = { requestRender: vi.fn(), terminal: { rows: 24 } };
+    const { editor } = makeEditor(true, true, tui);
+    editor.focused = true;
+    editor.setText("hello");
+    vi.mocked(truncateToWidth).mockClear();
+    const [line] = editor.render(40);
+    expect(line).toContain(CURSOR_MARKER);
+    expect(line.replace(/\x1b\[[0-9;]*m/g, "")).toContain("❯ hello");
+    expect(visibleWidth(line)).toBe(40);
+    expect(truncateToWidth).not.toHaveBeenCalled();
+  });
 
   it("leaves the host TUI methods untouched while rendering through the public editor API", () => {
     const requestRender = vi.fn();

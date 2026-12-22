@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { Text } from "@earendil-works/pi-tui";
-import { readUsageHistory } from "./analytics/usage-history";
+import { readUsageHistory, UsageHistoryCache } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
 import { installConsoleBridge } from "./core/console-bridge";
 import { detectTerminalTheme } from "./core/terminal-theme";
@@ -89,7 +89,8 @@ type NativeWorkingState = {
   indicatorOwned: boolean;
   indicatorThemeName: string | undefined;
   lastMessage: string | undefined;
-  pending: boolean;
+  frame: number;
+  pendingFrame: number | undefined;
   setIndicator: ReturnType<typeof resolveWorkingIndicatorSetter>;
 };
 
@@ -121,6 +122,7 @@ type SessionState = {
   working: NativeWorkingState;
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
+  usageHistoryCache: UsageHistoryCache;
   usageRetryTimer?: ReturnType<typeof setTimeout>;
   liveUsage: LiveSessionUsage | undefined;
   pendingAssistant: { previousCount: number; message?: { responseId?: string; timestamp: number } } | undefined;
@@ -137,16 +139,15 @@ type SessionState = {
 };
 
 const WORKING_ANIMATION_INTERVAL_MS = 100;
-const WORKING_INDICATOR_INTERVAL_MS = 80;
 const MIN_OUTPUT_TPS_INTERVAL_MS = 100;
 const MAX_OUTPUT_TPS = 10_000;
 const TOKYO_WORKING_GLYPHS = Object.freeze([
   "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
 ] as const);
 
-function renderTokyoWorkingFrame(theme: Theme | undefined, elapsedMs: number): string {
+function renderTokyoWorkingFrame(theme: Theme | undefined, frame: number): string {
   const palette = theme ? createTokyoNightPalette(theme) : undefined;
-  const glyph = TOKYO_WORKING_GLYPHS[Math.floor(elapsedMs / WORKING_INDICATOR_INTERVAL_MS) % TOKYO_WORKING_GLYPHS.length];
+  const glyph = TOKYO_WORKING_GLYPHS[frame];
   return palette?.fg("workingText", glyph) ?? glyph;
 }
 
@@ -526,7 +527,7 @@ export function registerTokyoNightExtension(
   const stopWorking = (session: SessionState): void => {
     session.working.stopAnimation?.();
     session.working.stopAnimation = undefined;
-    session.working.pending = false;
+    session.working.pendingFrame = undefined;
   };
   const resetWorking = (session: SessionState): void => {
     stopWorking(session);
@@ -590,24 +591,29 @@ export function registerTokyoNightExtension(
   };
   const publishWorking = (session: SessionState): void => {
     if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    if (!session.working.pending) return;
-    session.working.pending = false;
+    const frame = session.working.pendingFrame;
+    if (frame === undefined) return;
+    session.working.pendingFrame = undefined;
     syncWorkingIndicator(session);
-    const elapsed = Math.max(0, Date.now() - (session.working.phaseStartedAt ?? Date.now()));
     const message = session.working.indicatorOwned
-      ? `${renderTokyoWorkingFrame(session.ui.theme, elapsed)} ${workingMessage(session)}`
+      ? `${renderTokyoWorkingFrame(session.ui.theme, frame)} ${workingMessage(session)}`
       : workingMessage(session);
     try {
       if (session.working.lastMessage !== message) {
         session.ui.setWorkingMessage(message);
         session.working.lastMessage = message;
+        session.working.frame = frame;
       }
     }
     catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "working message update"); }
   };
-  const updateWorking = (session: SessionState): void => {
+  const updateWorking = (session: SessionState, advance = false): void => {
     if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    session.working.pending = true;
+    const { working } = session;
+    // Advance from the last successful publication, even if several ticks coalesce.
+    working.pendingFrame = advance && working.lastMessage !== undefined
+      ? (working.frame + 1) % TOKYO_WORKING_GLYPHS.length
+      : working.pendingFrame ?? working.frame;
     session.refreshScheduler?.requestRender();
   };
   const restoreWorkingUi = (session: SessionState): void => {
@@ -619,11 +625,12 @@ export function registerTokyoNightExtension(
   const startWorking = (session: SessionState): void => {
     stopWorking(session);
     session.working.lastMessage = undefined;
+    session.working.frame = 0;
     updateWorking(session);
     session.refreshScheduler?.flushNow();
     session.working.stopAnimation = session.refreshScheduler?.repeat(WORKING_ANIMATION_INTERVAL_MS, () => {
       if (!isCurrent(session)) { stopWorking(session); return; }
-      updateWorking(session);
+      updateWorking(session, true);
     });
   };
   const setWorkingPhase = (session: SessionState, phase: WorkingPhase, restart = false): boolean => {
@@ -899,6 +906,7 @@ export function registerTokyoNightExtension(
     if (activeNeonStudio?.session === session) {
       const studio = activeNeonStudio;
       activeNeonStudio = null;
+      studio.component?.dispose();
       try {
         closing = studio.controller.forceClose().catch((error) => {
           if (!isStaleExtensionContextError(error)) handleExtensionError(error, "Neon Studio teardown");
@@ -909,7 +917,7 @@ export function registerTokyoNightExtension(
         }
       }
     }
-    sessionRetirement = Promise.all([sessionRetirement, closing]).then(() => {});
+    sessionRetirement = Promise.all([sessionRetirement, closing, session.usageHistoryCache.dispose()]).then(() => {});
     return sessionRetirement;
   };
 
@@ -924,7 +932,7 @@ export function registerTokyoNightExtension(
         session.statusRenderCache.invalidate();
         session.resources.rainPanel?.invalidate();
         if (session.working.phaseStartedAt !== undefined) {
-          session.working.pending = true;
+          session.working.pendingFrame = session.working.frame;
           publishWorking(session);
         }
         requestHostRender(tui, force);
@@ -1085,15 +1093,14 @@ export function registerTokyoNightExtension(
             const config = configManager.get();
             return config.rainRows + (config.editorFrame ? 1 : 0);
           }
-          // Only budget surfaces we own, using the currently displayed Studio
-          // or editor rather than the height left over from a previous frame.
+          // Only the active Tokyo Night surface can account for its own layout.
           const studio = activeNeonStudio?.session === session ? activeNeonStudio : null;
           const surface = studio ? studio.component : session.resources.editor;
           if (!surface || (!studio &&
             session.ui.getEditorComponent() !== session.resources.editorFactory)) {
             return configManager.get().editorFrame ? 1 : 0;
           }
-          const editorRows = surface.render(width).length;
+          const editorRows = surface.measureRows(width);
           const statusRows = isFullscreenTui(tui)
             ? 0 : renderStatusLines(width, session.ui.theme).length;
           const workingRows = measureWorkingRows(width);
@@ -1345,11 +1352,13 @@ export function registerTokyoNightExtension(
         indicatorOwned: false,
         indicatorThemeName: undefined,
         lastMessage: undefined,
-        pending: false,
+        frame: 0,
+        pendingFrame: undefined,
         setIndicator: resolveWorkingIndicatorSetter(sessionUI),
       },
       kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
+      usageHistoryCache: new UsageHistoryCache(),
       liveUsage: undefined,
       pendingAssistant: undefined,
       liveUsageFinalizing: false,
@@ -1689,7 +1698,7 @@ export function registerTokyoNightExtension(
             previewThemes,
             getTheme: openingTheme ? () => ctx.ui.theme : undefined,
             getAutomaticTheme: () => automaticPreviewTheme,
-            loadUsageHistory: (signal) => readUsageHistory({ signal }),
+            loadUsageHistory: (signal) => readUsageHistory({ signal, sessionCache: studioSession.usageHistoryCache }),
           });
           activeNeonStudio.component = studioComponent.current;
           return studioComponent.current;

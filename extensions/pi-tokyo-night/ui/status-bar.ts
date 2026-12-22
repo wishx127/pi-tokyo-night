@@ -348,18 +348,7 @@ function getActiveBranchAssistantTokens(ctx: ExtensionContext): number {
   return tokens;
 }
 
-const getModuleBg = (m: Module): TokyoNightBackgroundRole | null => m.bg;
-
-// Powerline transition arrow between two modules (1-char wide)
-const buildTransition = (
-  from: Module,
-  to: Module,
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-): string => palette.transition(from.bg, to.bg, icons.transition);
-
 const getModuleText = (m: Module): string => ` ${m.text} `;
-const getModuleWidth = (m: Module): number => visibleWidth(getModuleText(m));
 const formatIconLabel = (icon: string, label: string): string =>
   icon ? `${icon} ${label}` : label;
 
@@ -368,143 +357,76 @@ const buildModule = (m: Module, palette: TokyoNightThemePalette): string => {
   return m.bg === null ? `${RESET_BG}${text}` : palette.bg(m.bg, text);
 };
 
-// Build a section (array of modules) with Powerline transitions
-const buildSection = (
-  modules: Module[],
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-) => {
-  let result = "";
-  let currentWidth = 0;
-
-  for (let i = 0; i < modules.length; i++) {
-    const m = modules[i];
-
-    // Powerline transition before module (except first)
-    if (i > 0) {
-      const transition = buildTransition(modules[i - 1], m, icons, palette);
-      result += transition;
-      currentWidth += visibleWidth(transition);
-    }
-
-    result += buildModule(m, palette);
-    currentWidth += getModuleWidth(m);
-  }
-
-  return { result, currentWidth };
-};
-
 type StatusLayout = {
-  oneLine: string;
   usageIncomplete: boolean;
   modules: Module[];
-  icons: StatusIcons;
+  leftCount: number;
+  widths: number[];
+  contentWidth: number;
+  transition: string;
+  transitionWidth: number;
   palette: TokyoNightThemePalette;
+  stretchSides: boolean;
 };
 
-const END_MODULE: Module = {
-  text: "",
-  bg: null,
-  fg: "statusContext",
-};
-
-const buildEndArrow = (
-  module: Module,
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-): string =>
-  module.noEndArrow ? "" : buildTransition(module, END_MODULE, icons, palette);
-
-function buildRow(
-  modules: Module[],
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-): string {
-  if (modules.length === 0) return "";
-  return `${buildSection(modules, icons, palette).result}${buildEndArrow(modules[modules.length - 1], icons, palette)}`;
+// Style only the modules and transitions that share a rendered row.
+function buildSection(layout: StatusLayout, start: number, end: number): string {
+  const { modules, palette, transition } = layout;
+  let result = "";
+  for (let i = start; i < end; i++) {
+    if (i > start) {
+      result += palette.transition(modules[i - 1].bg, modules[i].bg, transition);
+    }
+    result += buildModule(modules[i], palette);
+  }
+  return result;
 }
 
-function buildResponsiveRows(
-  modules: Module[],
-  width: number,
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-): string[] {
+function buildResponsiveRows(layout: StatusLayout, width: number): string[] {
+  const { modules, widths, transition, transitionWidth, palette } = layout;
   if (width <= 0 || modules.length === 0) return [];
 
-  const firstArrow = buildEndArrow(modules[0], icons, palette);
-  const firstArrowWidth = visibleWidth(firstArrow);
-  if (width <= firstArrowWidth + 2) {
-    return [truncateToWidth(firstArrow, width)];
+  const endArrow = (module: Module) =>
+    module.noEndArrow ? "" : palette.transition(module.bg, null, transition);
+  if (width <= (modules[0].noEndArrow ? 0 : transitionWidth) + 2) {
+    return [truncateToWidth(endArrow(modules[0]), width)];
   }
 
   const rows: string[] = [];
-  let current: Module[] = [];
+  let start = 0;
   let currentWidth = 0;
-
-  const flush = () => {
-    if (current.length === 0) return;
-    rows.push(buildRow(current, icons, palette));
-    current = [];
+  const flush = (end: number) => {
+    rows.push(buildSection(layout, start, end) + endArrow(modules[end - 1]));
+    start = end;
     currentWidth = 0;
   };
 
-  for (const module of modules) {
-    const moduleWidth = getModuleWidth(module);
-    const endArrowWidth = visibleWidth(buildEndArrow(module, icons, palette));
-
-    if (current.length > 0) {
-      const previous = current[current.length - 1];
-      const transition = buildTransition(previous, module, icons, palette);
-      const candidateWidth =
-        currentWidth + visibleWidth(transition) + moduleWidth + endArrowWidth;
-
-      if (candidateWidth <= width) {
-        current.push(module);
-        currentWidth += visibleWidth(transition) + moduleWidth;
-        continue;
-      }
-
-      // The next complete module does not fit. Keep the current row intact
-      // and try the module on a fresh row instead of truncating the row early.
-      flush();
+  for (let i = 0; i < modules.length; i++) {
+    const module = modules[i];
+    const arrowWidth = module.noEndArrow ? 0 : transitionWidth;
+    const required = widths[i] + arrowWidth;
+    if (i > start && currentWidth + transitionWidth + required > width) {
+      // Keep complete modules intact and try the next one on a fresh row.
+      flush(i);
     }
-
-    if (moduleWidth + endArrowWidth <= width) {
-      current = [module];
-      currentWidth = moduleWidth;
+    if (required <= width) {
+      currentWidth += (i > start ? transitionWidth : 0) + widths[i];
       continue;
     }
 
     // Omit TPS before shortening token and cache usage on a narrow row.
-    const textWidth = Math.max(0, width - endArrowWidth - 2);
+    const textWidth = width - arrowWidth - 2;
     const textWithoutTps = module.bg === "tokens"
       ? module.text.replace(/ TPS \d+$/, "")
       : module.text;
-    if (textWithoutTps !== module.text && visibleWidth(textWithoutTps) <= textWidth) {
-      const usageModule: Module = { ...module, text: textWithoutTps };
-      current = [usageModule];
-      currentWidth = getModuleWidth(usageModule);
-      flush();
-      continue;
-    }
-
-    // A module that cannot fit on an empty row may be truncated by its own
-    // measured text width. The end arrow is always reserved separately.
-    if (textWidth > 0) {
-      const truncatedModule: Module = {
-        ...module,
-        text: truncateToWidth(textWithoutTps, textWidth),
-      };
-      current = [truncatedModule];
-      currentWidth = getModuleWidth(truncatedModule);
-      flush();
-    } else {
-      rows.push(truncateToWidth(buildEndArrow(module, icons, palette), width));
-    }
+    const text = textWithoutTps !== module.text && visibleWidth(textWithoutTps) <= textWidth
+      ? textWithoutTps
+      : truncateToWidth(textWithoutTps, textWidth);
+    rows.push(buildModule({ ...module, text }, palette) + endArrow(module));
+    start = i + 1;
   }
 
-  flush();
+  if (start < modules.length) flush(modules.length);
   return rows;
 }
 
@@ -518,65 +440,21 @@ function buildColoredFill(
   return bgColor === null ? `${RESET_BG}${fill}${RESET_BG}` : palette.bg(bgColor, fill);
 }
 
-function buildWideStatusLine(
-  width: number,
-  leftModules: Module[],
-  rightModules: Module[],
-  leftSection: ReturnType<typeof buildSection>,
-  rightSection: ReturnType<typeof buildSection>,
-  icons: StatusIcons,
-  palette: TokyoNightThemePalette,
-  stretchSides: boolean,
-): string {
-  if (leftModules.length === 0 && rightModules.length === 0) return "";
+function buildWideStatusLine(layout: StatusLayout, width: number): string {
+  const { modules, leftCount, contentWidth, transition, palette, stretchSides } = layout;
+  const left = modules[leftCount - 1];
+  const right = modules[leftCount];
+  const padding = Math.max(0, width - 2 - contentWidth);
+  const leftFill = !left ? 0 : right && stretchSides ? Math.ceil(padding / 2) : padding;
 
-  const fillTargetWidth = Math.max(1, width - 2);
-  if (leftModules.length === 0) {
-    const fillWidth = Math.max(0, fillTargetWidth - rightSection.currentWidth);
-    return `${buildColoredFill(getModuleBg(rightModules[0]), fillWidth, palette)}${rightSection.result}`;
-  }
-  if (rightModules.length === 0) {
-    const fillWidth = Math.max(0, fillTargetWidth - leftSection.currentWidth);
-    return `${leftSection.result}${buildColoredFill(
-      getModuleBg(leftModules[leftModules.length - 1]),
-      fillWidth,
-      palette,
-    )}`;
-  }
-
-  const bridgeTransition = buildTransition(
-    leftModules[leftModules.length - 1],
-    rightModules[0],
-    icons,
-    palette,
-  );
-  const paddingWidth = Math.max(
-    0,
-    fillTargetWidth - leftSection.currentWidth - visibleWidth(bridgeTransition) - rightSection.currentWidth,
-  );
-  if (!stretchSides) {
-    return `${leftSection.result}${buildColoredFill(
-      getModuleBg(leftModules[leftModules.length - 1]),
-      paddingWidth,
-      palette,
-    )}${bridgeTransition}${rightSection.result}`;
-  }
-
-  const leftFillWidth = Math.ceil(paddingWidth / 2);
-  const rightFillWidth = paddingWidth - leftFillWidth;
-  return `${leftSection.result}${buildColoredFill(
-    getModuleBg(leftModules[leftModules.length - 1]),
-    leftFillWidth,
-    palette,
-  )}${bridgeTransition}${buildColoredFill(
-    getModuleBg(rightModules[0]),
-    rightFillWidth,
-    palette,
-  )}${rightSection.result}`;
+  return buildSection(layout, 0, leftCount) +
+    (left ? buildColoredFill(left.bg, leftFill, palette) : "") +
+    (left && right ? palette.transition(left.bg, right.bg, transition) : "") +
+    (right ? buildColoredFill(right.bg, padding - leftFill, palette) : "") +
+    buildSection(layout, leftCount, modules.length);
 }
 
 function buildStatusLayout(
-  width: number,
   theme: Theme,
   ctx: ExtensionContext,
   branch: string,
@@ -736,24 +614,23 @@ function buildStatusLayout(
       : []),
   ];
 
-  const leftSection = buildSection(leftModules, icons, palette);
-  const rightSection = buildSection(rightModules, icons, palette);
+  // Padding separates adjacent graphemes, so the widths add up before styling.
+  const modules = [...leftModules, ...rightModules];
+  const transitionWidth = visibleWidth(icons.transition);
+  const widths = modules.map((module) => visibleWidth(getModuleText(module)));
+  const contentWidth = widths.reduce((sum, value) => sum + value, 0) +
+    Math.max(0, modules.length - 1) * transitionWidth;
 
   return {
     usageIncomplete: Boolean(summary?.incomplete),
-    oneLine: buildWideStatusLine(
-      width,
-      leftModules,
-      rightModules,
-      leftSection,
-      rightSection,
-      icons,
-      palette,
-      stretchSides,
-    ),
-    modules: [...leftModules, ...rightModules],
-    icons,
+    modules,
+    leftCount: leftModules.length,
+    widths,
+    contentWidth,
+    transition: icons.transition,
+    transitionWidth,
     palette,
+    stretchSides,
   };
 }
 
@@ -770,7 +647,6 @@ export function buildStatusLine(
   outputTps?: number,
 ): string {
   const layout = buildStatusLayout(
-    width,
     theme,
     ctx,
     branch,
@@ -781,7 +657,7 @@ export function buildStatusLine(
     liveUsage,
     outputTps,
   );
-  return truncateToWidth(layout.oneLine, width);
+  return truncateToWidth(buildWideStatusLine(layout, width), width);
 }
 
 export function buildStatusLines(
@@ -801,7 +677,6 @@ export function buildStatusLines(
 
   const renderWidth = Math.floor(width);
   const layout = buildStatusLayout(
-    renderWidth,
     theme,
     ctx,
     branch,
@@ -814,16 +689,9 @@ export function buildStatusLines(
   );
 
   onUsageRead?.(layout.usageIncomplete);
-  if (visibleWidth(layout.oneLine) <= renderWidth) {
-    return [layout.oneLine];
-  }
-
-  return buildResponsiveRows(
-    layout.modules,
-    renderWidth,
-    layout.icons,
-    layout.palette,
-  );
+  return layout.contentWidth <= renderWidth
+    ? [buildWideStatusLine(layout, renderWidth)]
+    : buildResponsiveRows(layout, renderWidth);
 }
 
 export function shortName(id: string): string {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   composeFrameDock,
   getFrameContentWidth,
@@ -7,10 +7,39 @@ import {
   renderFrameSegment,
 } from "./frame-layout";
 
+vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
+  const tui = await importOriginal<typeof import("@earendil-works/pi-tui")>();
+  return { ...tui, truncateToWidth: vi.fn(tui.truncateToWidth) };
+});
+
 const stripAnsi = (value: string): string =>
   value.replace(/\x1b\[[0-9;]*m/g, "");
 
 describe("shared frame layout", () => {
+  it("passes through exact-width styled rain rows without asking Pi to truncate them", () => {
+    const row = "\x1b[38;2;255;220;170m🌙\x1b[39m  \x1b[1m\\\x1b[22m · ";
+    vi.mocked(truncateToWidth).mockClear();
+    const [line] = renderFrameSegment({
+      width: 10, lines: [row], frameEnabled: true, role: "middle",
+    });
+    expect(line).toContain(row);
+    expect(visibleWidth(line)).toBe(10);
+    expect(truncateToWidth).not.toHaveBeenCalled();
+  });
+
+  it("clips wide text and pads combining marks even when string length matches the width", () => {
+    const lines = renderFrameSegment({
+      width: 4, lines: ["界a", "e\u0301"], frameEnabled: true, role: "middle",
+    });
+    expect(lines.map(stripAnsi)).toEqual(["│..│", "│e\u0301 │"]);
+  });
+
+  it("drops even zero-width styling when no columns are available", () => {
+    expect(renderFrameSegment({
+      width: 0, lines: ["\x1b[39m"], frameEnabled: false, role: "middle",
+    })).toEqual([""]);
+  });
+
   it("composes top, middle, and bottom surfaces into one continuous card", () => {
     const lines = [
       ...renderFrameSegment({

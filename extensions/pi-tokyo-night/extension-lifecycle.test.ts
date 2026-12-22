@@ -319,6 +319,32 @@ describe("temporary settings", () => {
 });
 
 describe("public layout and lifecycle contract", () => {
+  it.each(["regular", "fullscreen"])("measures stable %s input once across rain ticks and reflows on edits", async (mode) => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const tui = { mode, requestRender: vi.fn(), terminal: { rows: 16, columns: 80 } };
+      const editor = fixture.editorFactory(tui, { borderColor: () => "" }, {});
+      const rain = fixture.widgets.get("tokyo-rain")(tui);
+      const draw = vi.spyOn(editor, "render");
+      const initial = rain.render(80).length;
+      draw.mockClear();
+      rain.hasVisibleChanges();
+      expect(rain.render(80)).toHaveLength(initial);
+      expect(draw).not.toHaveBeenCalled();
+
+      editor.setText("a\nb\nc\nd\ne");
+      expect(rain.render(80).length).toBeLessThan(initial);
+      editor.setText("a");
+      expect(rain.render(80)).toHaveLength(initial);
+      tui.terminal.rows = 8;
+      expect(rain.render(80)).toHaveLength(1);
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
   it("makes room for the editor on short screens and restores status after growing", async () => {
     const fixture = makeFixture();
     fixture.ctx.model = { id: "a-long-model-with-extra-details", provider: "demo", contextWindow: 64000 };
@@ -380,6 +406,10 @@ describe("public layout and lifecycle contract", () => {
     await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
 
     expect(rain.render(80)).toHaveLength(9);
+    const draw = vi.spyOn(fixture.customComponent, "render");
+    rain.hasVisibleChanges();
+    expect(rain.render(80)).toHaveLength(9);
+    expect(draw).not.toHaveBeenCalled();
     tui.terminal.rows = 12;
     expect(rain.render(80)).toHaveLength(1);
     expect(rain.render(80)[0]).toContain("╭");
@@ -525,6 +555,8 @@ describe("public layout and lifecycle contract", () => {
       await vi.advanceTimersByTimeAsync(400);
       expect(tui.requestRender.mock.calls.filter(([force]) => force === true)).toHaveLength(1);
 
+      const lastWorkingLine = () => fixture.ui.setWorkingMessage.mock.calls.at(-1)![0].replace(/\x1b\[[0-9;]*m/g, "");
+      const pausedGlyph = lastWorkingLine()[0];
       recoveryEvents!.onActive(false);
       recoveryEvents!.onFocus(false);
       fixture.ui.setWorkingMessage.mockClear();
@@ -532,6 +564,13 @@ describe("public layout and lifecycle contract", () => {
       await vi.advanceTimersByTimeAsync(400);
       expect(fixture.ui.setWorkingMessage).not.toHaveBeenCalled();
       expect(tui.requestRender).not.toHaveBeenCalled();
+
+      recoveryEvents!.onActive(true);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(lastWorkingLine()).toBe(`${pausedGlyph} Waiting 2.6s`);
+      await vi.advanceTimersByTimeAsync(100);
+      const glyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+      expect(lastWorkingLine()[0]).toBe(glyphs[(glyphs.indexOf(pausedGlyph) + 1) % glyphs.length]);
     } finally {
       await fixture.emit("session_shutdown", {}, fixture.ctx);
     }
@@ -823,7 +862,42 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
-  it("aborts a Usage history scan when Neon Studio closes", async () => {
+  it("keeps Usage records across Studio openings only until the Pi session ends", async () => {
+    const agent = fs.mkdtempSync(path.join(os.tmpdir(), "tokyo-studio-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const fixture = makeFixture();
+    const reads = vi.spyOn(usageHistory, "readUsageHistory");
+    const openUsage = async () => {
+      const previous = fixture.customComponent;
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).not.toBe(previous));
+      fixture.customComponent.handleInput("\t");
+      fixture.customComponent.handleInput("\t");
+      await vi.waitFor(() => expect(fixture.customComponent.render(80).join("\n")).toContain("example/model"));
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+      return (await reads.mock.results.at(-1)!.value)?.records;
+    };
+    try {
+      fs.mkdirSync(path.join(agent, "sessions"));
+      fs.writeFileSync(path.join(agent, "sessions", "a.jsonl"), JSON.stringify({
+        type: "usage", provider: "example", model: "model", timestamp: Date.now(), usage: { input: 42 },
+      }));
+      await fixture.emit("session_start", {}, fixture.ctx);
+      const first = await openUsage();
+      expect(await openUsage()).toBe(first);
+      await fixture.emit("session_shutdown", { reason: "reload" }, fixture.ctx);
+      await fixture.emit("session_start", {}, fixture.ctx);
+      const reopened = await openUsage();
+      expect(reopened).toEqual(first);
+      expect(reopened).not.toBe(first);
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["escape", "shutdown"])("aborts a Usage history scan on Studio close via %s", async (reason) => {
     let scanSignal: AbortSignal | undefined;
     vi.spyOn(usageHistory, "readUsageHistory").mockImplementation(({ signal } = {}) => {
       scanSignal = signal;
@@ -839,11 +913,27 @@ describe("public layout and lifecycle contract", () => {
     }
     await vi.waitFor(() => expect(scanSignal).toBeDefined());
 
-    fixture.customComponent.handleInput("\x1b");
-    await studio;
-
-    expect(scanSignal?.aborted).toBe(true);
-    await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    if (reason === "shutdown") {
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      const save = vi.mocked(TokyoConfigManager.prototype.write).mockImplementationOnce(async () => {
+        await blocked;
+        return true;
+      });
+      const shutdown = fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+      try {
+        await vi.waitFor(() => expect(save).toHaveBeenCalled());
+        expect(scanSignal?.aborted).toBe(true);
+      } finally {
+        release();
+        await Promise.all([studio, shutdown]);
+      }
+    } else {
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+      expect(scanSignal?.aborted).toBe(true);
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
   });
 
   it("reuses fully rendered status lines while semantic inputs stay unchanged", async () => {

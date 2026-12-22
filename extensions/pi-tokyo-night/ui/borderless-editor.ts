@@ -41,6 +41,16 @@ export class BorderlessEditor extends CustomEditor {
   private readonly tuiRef: TUI;
   private readonly hideBorder = (border: string) => /[↑↓.]/.test(border) ? SCROLL_BORDER : "";
   private statusRows = Infinity;
+  private measuredInput?: {
+    width: number;
+    rows: number;
+    fullscreen: boolean;
+    padding: number;
+    promptWidth: number;
+    config: object;
+    text: string;
+    height: number;
+  };
   private disposed = false;
   private mouseLayout?: MouseBounds & {
     layoutWidth: number;
@@ -86,6 +96,34 @@ export class BorderlessEditor extends CustomEditor {
 
   dispose(): void {
     this.disposed = true;
+    this.measuredInput = undefined;
+  }
+
+  invalidate(): void {
+    super.invalidate();
+    this.measuredInput = undefined;
+  }
+
+  /** Reuse only the input height. Pi still paints the cursor and handles scrolling. */
+  measureRows(width: number): number {
+    const cached = this.measuredInput;
+    const config = this.dependencies.config.get();
+    try {
+      if (
+        cached && cached.width === width && cached.rows === this.tuiRef.terminal?.rows &&
+        cached.fullscreen === isFullscreenTui(this.tuiRef) && cached.config === config &&
+        cached.padding === (this.getPaddingX?.() ?? 0) && this.isShowingAutocomplete?.() === false &&
+        cached.text === this.getText() && (cached.promptWidth === 0 ||
+          cached.promptWidth === visibleWidth(this.promptPrefix(this.dependencies.getPalette?.())))
+      ) {
+        if (!cached.fullscreen || this.statusRows === 0) return cached.height;
+        const bottom = this.dependencies.renderFullscreenStatus?.(width);
+        return cached.height + Math.min(this.statusRows, bottom?.length || Number(config.editorFrame));
+      }
+    } catch {
+      // Let the normal render path handle theme or status errors and reserve recovery rows.
+    }
+    return this.render(width).length;
   }
 
   requestRender(force = false): void {
@@ -93,6 +131,7 @@ export class BorderlessEditor extends CustomEditor {
   }
 
   render(width: number): string[] {
+    this.measuredInput = undefined;
     this.statusRows = Infinity;
     try {
       // Pi may copy the default editor appearance into a custom editor after
@@ -116,9 +155,9 @@ export class BorderlessEditor extends CustomEditor {
             lines[top + row] = lines[top + row].replace(BOX.v, arrow);
           }
         }
-        return this.renderDockLines(lines, width);
+        return this.renderDockLines(lines, width, 0);
       }
-      return this.renderDockLines(this.renderEditorMode(width), width);
+      return this.renderEditorMode(width);
     } catch (error) {
       handleExtensionError(error, "BorderlessEditor render");
       return isFullscreenTui(this.tuiRef)
@@ -197,11 +236,21 @@ export class BorderlessEditor extends CustomEditor {
     return [...lines.slice(0, this.statusRows - 1), lines[lines.length - 1]];
   }
 
-  private renderDockLines(lines: string[], width: number): string[] {
+  private renderDockLines(lines: string[], width: number, promptWidth: number): string[] {
     const fullscreen = isFullscreenTui(this.tuiRef);
     const rows = this.tuiRef.terminal?.rows;
     const { editorFrame, panel } = this.dependencies.config.get();
     if (Number.isFinite(rows) && rows > 0) {
+      if (panel && lines.length <= rows && this.statusRows === Infinity && this.isShowingAutocomplete?.() === false) {
+        // A live paste marker wraps differently from the same literal text.
+        const text = this.getText();
+        if (!text.includes("[paste #")) {
+          this.measuredInput = {
+            width, rows, fullscreen, promptWidth, padding: this.getPaddingX?.() ?? 0,
+            config: this.dependencies.config.get(), text, height: lines.length,
+          };
+        }
+      }
       // Rain owns the shared top edge when enabled. Fullscreen also reserves
       // one transcript row and a spacer above the widgets.
       const reserved = (editorFrame && panel ? 1 : 0) + (fullscreen ? 2 : 0);
@@ -248,11 +297,15 @@ export class BorderlessEditor extends CustomEditor {
     ];
   }
 
+  private promptPrefix(palette?: TokyoNightThemePalette): string {
+    return ` ${palette?.fg("prompt", "❯") ?? "❯"} `;
+  }
+
   private renderEditorMode(width: number): string[] {
     const config = this.dependencies.config.get();
     const frameEnabled = config.editorFrame;
     const palette = this.dependencies.getPalette?.();
-    const promptPrefix = ` ${palette?.fg("prompt", "❯") ?? "❯"} `;
+    const promptPrefix = this.promptPrefix(palette);
     const promptWidth = visibleWidth(promptPrefix);
     const continuationPrefix = " ".repeat(promptWidth);
     const innerWidth = Math.max(
@@ -271,16 +324,16 @@ export class BorderlessEditor extends CustomEditor {
       const prefix = arrow
         ? ` ${palette?.fg("prompt", arrow) ?? arrow} `
         : row === 0 ? promptPrefix : continuationPrefix;
-      const content = truncateToWidth(`${prefix}${line}`, innerWidth);
-      result.push(content);
+      result.push(`${prefix}${line}`);
     }
-    return renderFrameSegment({
+    const framed = renderFrameSegment({
       width,
       lines: result,
       frameEnabled,
       role: getMainSurfaceFrameRole(config.panel),
       palette,
     });
+    return this.renderDockLines(framed, width, promptWidth);
   }
 
 }
