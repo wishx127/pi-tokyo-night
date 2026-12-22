@@ -107,6 +107,12 @@ export class NeonStudioComponent implements Component {
     summary: UsageDashboardSummary;
   } | undefined;
   private dashboardAbortController: AbortController | undefined;
+  private measuredBody?: {
+    width: number;
+    config: object;
+    summary: UsageDashboardSummary | undefined;
+    rows: number;
+  };
   private disposed = false;
 
   constructor(
@@ -118,6 +124,7 @@ export class NeonStudioComponent implements Component {
 
   handleInput(data: string): void {
     if (this.disposed) return;
+    this.invalidate();
     if (matchesKey(data, "tab")) {
       const previousSection = SECTIONS[this.sectionIndex].id;
       this.sectionIndex = (this.sectionIndex + 1) % SECTIONS.length;
@@ -210,6 +217,16 @@ export class NeonStudioComponent implements Component {
     }, redraw);
   }
 
+  /** Rain only needs the height. The fullscreen status can change independently. */
+  measureRows(width: number): number {
+    const cached = this.measuredBody;
+    if (!cached || width !== cached.width || cached.config !== this.controller.config.get() ||
+      (SECTIONS[this.sectionIndex].id === "usage" && cached.summary !== this.getDashboardSummary())) {
+      return this.render(width).length;
+    }
+    return cached.rows + this.withFullscreenStatus([], width).length;
+  }
+
   render(width: number): string[] {
     const outputWidth = Number.isFinite(width)
       ? Math.max(0, Math.floor(width))
@@ -231,19 +248,28 @@ export class NeonStudioComponent implements Component {
       ? this.getDashboardLines(renderTheme, contentWidth, tabs)
       : this.getSettingsLines(renderTheme, activeSection.id, tabs, contentWidth);
 
-    return this.withFullscreenStatus(renderFrameSegment({
+    const lines = renderFrameSegment({
       width: outputWidth,
       lines: content,
       frameEnabled: config.editorFrame,
       role: getMainSurfaceFrameRole(config.panel),
       palette,
-    }), outputWidth, palette);
+    });
+    this.measuredBody = {
+      width: outputWidth, config, rows: lines.length,
+      summary: activeSection.id === "usage" && this.dashboardState.kind === "ready"
+        ? this.dashboardSummaryCache?.summary : undefined,
+    };
+    return this.withFullscreenStatus(lines, outputWidth, palette);
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.measuredBody = undefined;
+  }
 
   dispose(): void {
     this.cancelDashboardLoad();
+    this.invalidate();
     this.dashboardSummaryCache = undefined;
     this.disposed = true;
   }

@@ -1085,15 +1085,14 @@ export function registerTokyoNightExtension(
             const config = configManager.get();
             return config.rainRows + (config.editorFrame ? 1 : 0);
           }
-          // Only budget surfaces we own, using the currently displayed Studio
-          // or editor rather than the height left over from a previous frame.
+          // Only the active Tokyo Night surface can account for its own layout.
           const studio = activeNeonStudio?.session === session ? activeNeonStudio : null;
           const surface = studio ? studio.component : session.resources.editor;
           if (!surface || (!studio &&
             session.ui.getEditorComponent() !== session.resources.editorFactory)) {
             return configManager.get().editorFrame ? 1 : 0;
           }
-          const editorRows = surface.render(width).length;
+          const editorRows = surface.measureRows(width);
           const statusRows = isFullscreenTui(tui)
             ? 0 : renderStatusLines(width, session.ui.theme).length;
           const workingRows = measureWorkingRows(width);

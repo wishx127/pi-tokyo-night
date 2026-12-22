@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   DEFAULT_TOKYO_NIGHT_PALETTE,
   type TokyoNightThemePalette,
@@ -73,7 +73,20 @@ function renderEdge(
   return frameColor(`${left}${BOX.h.repeat(width - 2)}${right}`, palette);
 }
 
+function fitsExactly(line: string, width: number): boolean {
+  if (width === 0 || line.length < width) return false;
+  // Pi knows the width of its own cursor and selection markers.
+  if (line.includes(CURSOR_MARKER)) {
+    return !/[^\x00-\x7f❯]/.test(line) && visibleWidth(line) === width;
+  }
+  // For rain and simple prompts, UTF-16 length after removing SGR equals
+  // terminal width (including two units for 🌙). Other text needs Pi's fitter.
+  const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+  return plain.length === width && !/[^\x20-\x7e·🌙❯]/u.test(plain);
+}
+
 function fitLine(line: string, width: number, pad: boolean): string {
+  if (fitsExactly(line, width)) return line;
   const clipped = truncateToWidth(line, width);
   return pad
     ? clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)))

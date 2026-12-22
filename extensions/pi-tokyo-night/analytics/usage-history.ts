@@ -87,6 +87,18 @@ function dayStartOffset(today: Date, offset: number): number {
   return date.getTime();
 }
 
+/** Find the last local midnight at or before an in-window timestamp. */
+function findDayIndex(daily: readonly DailyUsage[], timestamp: number): number {
+  let low = 0;
+  let high = daily.length;
+  while (low + 1 < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (daily[middle]!.dayStart <= timestamp) low = middle;
+    else high = middle;
+  }
+  return low;
+}
+
 /** Summarize Pi session usage by local calendar day. */
 export function summarizeUsageHistory(
   history: UsageHistory,
@@ -119,8 +131,10 @@ export function summarizeUsageHistory(
     day.setHours(0, 0, 0, 0);
     daily.push({ dayStart: day.getTime(), tokens: 0 });
   }
-  const dailyIndex = new Map(daily.map((day, index) => [day.dayStart, index]));
+  if (daily.length === 0) return { totalTokens: 0, daily, models: [] };
   const models = new Map<string, ModelUsage>();
+  let dayIndex = 0;
+  let model: ModelUsage | undefined;
 
   for (const record of history.records) {
     if (
@@ -133,25 +147,30 @@ export function summarizeUsageHistory(
       continue;
     }
 
-    const dayIndex = dailyIndex.get(startOfDay(new Date(record.timestamp)));
-    if (dayIndex === undefined) continue;
+    // Adjacent replies often share a day and model, but sessions can arrive out of order.
+    if (
+      record.timestamp < daily[dayIndex]!.dayStart ||
+      record.timestamp >= (daily[dayIndex + 1]?.dayStart ?? windowEnd)
+    ) {
+      dayIndex = findDayIndex(daily, record.timestamp);
+    }
     daily[dayIndex]!.tokens += record.tokens;
 
-    const key = `${record.provider}\u0000${record.model}`;
-    const existing = models.get(key);
-    if (existing) {
-      existing.tokens += record.tokens;
-      existing.dailyTokens[dayIndex]! += record.tokens;
-    } else {
-      const dailyTokens = new Array<number>(daily.length).fill(0);
-      dailyTokens[dayIndex] = record.tokens;
-      models.set(key, {
-        provider: record.provider,
-        model: record.model,
-        tokens: record.tokens,
-        dailyTokens,
-      });
+    if (!model || model.provider !== record.provider || model.model !== record.model) {
+      const key = `${record.provider}\u0000${record.model}`;
+      model = models.get(key);
+      if (!model) {
+        model = {
+          provider: record.provider,
+          model: record.model,
+          tokens: 0,
+          dailyTokens: new Array<number>(daily.length).fill(0),
+        };
+        models.set(key, model);
+      }
     }
+    model.tokens += record.tokens;
+    model.dailyTokens[dayIndex]! += record.tokens;
   }
 
   const modelDistribution = Array.from(models.values()).sort((left, right) =>
@@ -568,6 +587,36 @@ function dedupeUsageRecords(sessions: Map<string, SessionUsage>): UsageRecord[] 
   return result;
 }
 
+const SESSION_SCAN_CONCURRENCY = 4;
+
+async function scanSessionFile(
+  filePath: string,
+  cached: CachedFileState | undefined,
+  signal?: AbortSignal,
+): Promise<SessionUsage | CachedFileState | undefined> {
+  let before: { size: number; mtimeMs: number };
+  try {
+    before = cacheFingerprint(await stat(filePath));
+  } catch {
+    return undefined;
+  }
+  if (cached && cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
+    return cached;
+  }
+
+  const parsed = await readSessionFile(filePath, signal);
+  if (!parsed || signal?.aborted) return undefined;
+  try {
+    const after = cacheFingerprint(await stat(filePath));
+    if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
+      return { ...before, ...parsed };
+    }
+  } catch {
+    // A live append or deletion remains usable for this view, but is not cached.
+  }
+  return parsed;
+}
+
 /** Read reported usage from every local Pi session. */
 export async function readUsageHistory(
   options: ReadUsageHistoryOptions = {},
@@ -583,52 +632,33 @@ export async function readUsageHistory(
   await collectSessionFiles(sessionsDirectory, files, options.signal, true);
   if (options.signal?.aborted) return null;
 
-  const previous = cachePath ? await loadUsageHistoryCache(cachePath) : new Map();
+  const previous = cachePath ? await loadUsageHistoryCache(cachePath) : new Map<string, CachedFileState>();
   if (options.signal?.aborted) return null;
 
   files.sort();
+  // Bound open streams and abort listeners. Merge in filename order even
+  // when a large session finishes after later files.
+  const results = new Array<SessionUsage | CachedFileState | undefined>(files.length);
+  let next = 0;
+  const scan = async () => {
+    while (next < files.length && !options.signal?.aborted) {
+      const index = next++;
+      const filePath = files[index]!;
+      results[index] = await scanSessionFile(filePath, previous.get(filePath), options.signal);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(files.length, SESSION_SCAN_CONCURRENCY) }, scan));
+  if (options.signal?.aborted) return null;
+
   const current = new Map<string, CachedFileState>();
   const sessions = new Map<string, SessionUsage>();
-  const scannedFiles = new Set<string>();
-  let dirty = false;
-
-  for (const filePath of files) {
-    if (options.signal?.aborted) return null;
-    let before: { size: number; mtimeMs: number };
-    try {
-      before = cacheFingerprint(await stat(filePath));
-    } catch {
-      dirty = true;
-      continue;
-    }
-    scannedFiles.add(filePath);
-
-    const cached = previous.get(filePath);
-    const path = sessionPath(resolve(filePath));
-    if (cached && cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
-      current.set(filePath, cached);
-      sessions.set(path, cached);
-      continue;
-    }
-
-    dirty = true;
-    const parsed = await readSessionFile(filePath, options.signal);
-    if (options.signal?.aborted) return null;
-    if (!parsed) continue;
-    sessions.set(path, parsed);
-
-    try {
-      const after = cacheFingerprint(await stat(filePath));
-      if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
-        current.set(filePath, { ...before, ...parsed });
-      }
-    } catch {
-      // A live append or deletion remains usable for this view, but is not cached.
-    }
-  }
-
-  for (const filePath of previous.keys()) {
-    if (!scannedFiles.has(filePath)) dirty = true;
+  let dirty = previous.size !== files.length;
+  for (const [index, filePath] of files.entries()) {
+    const result = results[index];
+    if (!result || result !== previous.get(filePath)) dirty = true;
+    if (!result) continue;
+    sessions.set(sessionPath(resolve(filePath)), result);
+    if ("mtimeMs" in result) current.set(filePath, result);
   }
 
   if (cachePath && dirty && !options.signal?.aborted) {

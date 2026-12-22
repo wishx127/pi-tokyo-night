@@ -2,11 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import * as errors from "../core/errors";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Theme, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as tui from "@earendil-works/pi-tui";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { buildStatusLine, buildStatusLines, getAssistantProgress, shortName, shortenPath } from "./status-bar";
 import { getFrameContentWidth } from "./frame-layout";
 import { createKimiUsageStore } from "../usage";
 import type { UsageSnapshot } from "../usage";
+
+vi.mock("@earendil-works/pi-tui", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@earendil-works/pi-tui")>(),
+}));
 
 const theme = {
   fg: (_color: string, text: string) => text,
@@ -486,6 +491,18 @@ describe("buildStatusLine", () => {
       expect(plain).toContain(label);
     }
     expect(lines[0]).toContain("TPS 99");
+  });
+
+  it("wraps status rows without measuring a module again or measuring a discarded wide line", () => {
+    const measure = vi.spyOn(tui, "visibleWidth");
+    try {
+      const rows = buildStatusLines(25, theme, makeContext([]), "main", "high", makeStatusConfig());
+      expect(rows[0].replace(/\x1b\[[0-9;]*m/g, "")).toBe(" \uE795 test-model \uE0B0 ⚡ high \uE0B0");
+      expect(rows[0]).toMatch(/\x1b\[49m\x1b\[38;2;61;43;122m\uE0B0\x1b\[49m\x1b\[39m$/);
+      expect(measure.mock.calls.filter(([text]) => text.includes("test-model"))).toHaveLength(1);
+    } finally {
+      measure.mockRestore();
+    }
   });
 
   it("packs complete modules into the first row before wrapping", () => {

@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
   readUsageHistory,
@@ -44,6 +45,34 @@ describe("summarizeUsageHistory", () => {
       { provider: "anthropic", model: "claude", tokens: 50, dailyTokens: [0, 50, 0] },
     ]);
   });
+
+  it.each([new Date(2026, 2, 9, 12), new Date(2026, 10, 2, 12)])(
+    "keeps unordered sessions and models separate across local midnight before %s",
+    (now) => {
+      const midnight = new Date(now).setHours(0, 0, 0, 0);
+      const previous = localDate(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0);
+      const history: UsageHistory = {
+        records: [
+          { timestamp: previous, provider: "a", model: "x", tokens: 1 },
+          { timestamp: midnight - 1, provider: "a", model: "x", tokens: 2 },
+          { timestamp: midnight, provider: "a", model: "x", tokens: 4 },
+          { timestamp: midnight, provider: "b", model: "x", tokens: 8 },
+          { timestamp: NaN, provider: "a", model: "x", tokens: 999 },
+          { timestamp: previous, provider: "b", model: "y", tokens: 16 },
+          { timestamp: previous - 1, provider: "a", model: "x", tokens: 32 },
+        ],
+      };
+
+      const summary = summarizeUsageHistory(history, "all", now);
+
+      expect(summary.daily.map((day) => day.tokens)).toEqual([32, 19, 12]);
+      expect(summary.models).toEqual([
+        { provider: "a", model: "x", tokens: 39, dailyTokens: [32, 3, 4] },
+        { provider: "b", model: "y", tokens: 16, dailyTokens: [0, 16, 0] },
+        { provider: "b", model: "x", tokens: 8, dailyTokens: [0, 0, 8] },
+      ]);
+    },
+  );
 
   it("builds an all-conversations daily window from the first valid record through today", () => {
     const now = new Date(2026, 2, 10, 15);
@@ -184,6 +213,72 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
+  function holdSessionReads() {
+    const streams = new Map<string, PassThrough>();
+    vi.mocked(createReadStream).mockImplementation((file) => {
+      const stream = new PassThrough();
+      streams.set(String(file), stream);
+      return stream as unknown as ReturnType<typeof createReadStream>;
+    });
+    return streams;
+  }
+
+  it("bounds overlapping file reads and preserves filename order when they finish out of order", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const cachePath = join(sessionsDirectory, "usage-cache.json");
+    const controller = new AbortController();
+    const files = [1, 2, 3, 4, 5, 6].map((n) => join(sessionsDirectory, `${n}.jsonl`));
+    let pending: ReturnType<typeof readUsageHistory> | undefined;
+    try {
+      await Promise.all(files.map((file) => writeFile(file, "")));
+      const streams = holdSessionReads();
+      const finish = (n: number) => streams.get(files[n - 1]!)!.end(JSON.stringify({
+        type: "usage", timestamp: 1, usage: { input: n },
+      }));
+      pending = readUsageHistory({ sessionsDirectory, cachePath, signal: controller.signal });
+      await vi.waitFor(() => expect([...streams.keys()].sort()).toEqual(files.slice(0, 4)));
+      finish(4);
+      finish(3);
+      await vi.waitFor(() => expect(streams.size).toBe(6));
+      for (const n of [6, 5, 2, 1]) finish(n);
+      const history = await pending;
+      expect(history?.records.map((record) => record.tokens)).toEqual([1, 2, 3, 4, 5, 6]);
+      vi.mocked(createReadStream).mockReset();
+      const cached = await readUsageHistory({ sessionsDirectory, cachePath });
+      expect(cached?.records).toEqual(history?.records);
+      expect(createReadStream).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      await pending;
+      vi.mocked(createReadStream).mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels active reads without opening queued files or replacing the cache", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const cachePath = join(sessionsDirectory, "usage-cache.json");
+    const controller = new AbortController();
+    let pending: ReturnType<typeof readUsageHistory> | undefined;
+    try {
+      await writeFile(cachePath, "{}");
+      await Promise.all([1, 2, 3, 4, 5].map((n) => writeFile(join(sessionsDirectory, `${n}.jsonl`), "")));
+      const streams = holdSessionReads();
+      pending = readUsageHistory({ sessionsDirectory, cachePath, signal: controller.signal });
+      await vi.waitFor(() => expect(streams.size).toBe(4));
+      controller.abort();
+      await expect(pending).resolves.toBeNull();
+      expect(streams.size).toBe(4);
+      expect([...streams.values()].every((stream) => stream.destroyed)).toBe(true);
+      expect(await readFile(cachePath, "utf8")).toBe("{}");
+    } finally {
+      controller.abort();
+      await pending;
+      vi.mocked(createReadStream).mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("retries unchanged files after a transient read failure and keeps other sessions usable", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const cachePath = join(sessionsDirectory, "usage-cache.json");
@@ -200,15 +295,19 @@ describe("summarizeUsageHistory", () => {
           },
         }));
       }
-      vi.mocked(createReadStream).mockImplementationOnce(() => {
-        throw new Error("Temporary read failure");
+      const open = vi.mocked(createReadStream).getMockImplementation()!;
+      vi.mocked(createReadStream).mockImplementation((file, options) => {
+        if (file === join(sessionsDirectory, "10.jsonl")) throw new Error("Temporary read failure");
+        return open(file, options);
       });
       const first = await readUsageHistory({ sessionsDirectory, cachePath });
+      vi.mocked(createReadStream).mockReset();
       const second = await readUsageHistory({ sessionsDirectory, cachePath });
 
       expect(first?.records.map((record) => record.tokens)).toEqual([20]);
       expect(second?.records.map((record) => record.tokens)).toEqual([10, 20]);
     } finally {
+      vi.mocked(createReadStream).mockReset();
       await rm(sessionsDirectory, { recursive: true, force: true });
     }
   });

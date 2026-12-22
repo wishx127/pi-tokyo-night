@@ -319,6 +319,32 @@ describe("temporary settings", () => {
 });
 
 describe("public layout and lifecycle contract", () => {
+  it.each(["regular", "fullscreen"])("measures stable %s input once across rain ticks and reflows on edits", async (mode) => {
+    vi.useFakeTimers();
+    const fixture = makeFixture();
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const tui = { mode, requestRender: vi.fn(), terminal: { rows: 16, columns: 80 } };
+      const editor = fixture.editorFactory(tui, { borderColor: () => "" }, {});
+      const rain = fixture.widgets.get("tokyo-rain")(tui);
+      const draw = vi.spyOn(editor, "render");
+      const initial = rain.render(80).length;
+      draw.mockClear();
+      rain.hasVisibleChanges();
+      expect(rain.render(80)).toHaveLength(initial);
+      expect(draw).not.toHaveBeenCalled();
+
+      editor.setText("a\nb\nc\nd\ne");
+      expect(rain.render(80).length).toBeLessThan(initial);
+      editor.setText("a");
+      expect(rain.render(80)).toHaveLength(initial);
+      tui.terminal.rows = 8;
+      expect(rain.render(80)).toHaveLength(1);
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
   it("makes room for the editor on short screens and restores status after growing", async () => {
     const fixture = makeFixture();
     fixture.ctx.model = { id: "a-long-model-with-extra-details", provider: "demo", contextWindow: 64000 };
@@ -380,6 +406,10 @@ describe("public layout and lifecycle contract", () => {
     await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
 
     expect(rain.render(80)).toHaveLength(9);
+    const draw = vi.spyOn(fixture.customComponent, "render");
+    rain.hasVisibleChanges();
+    expect(rain.render(80)).toHaveLength(9);
+    expect(draw).not.toHaveBeenCalled();
     tui.terminal.rows = 12;
     expect(rain.render(80)).toHaveLength(1);
     expect(rain.render(80)[0]).toContain("╭");

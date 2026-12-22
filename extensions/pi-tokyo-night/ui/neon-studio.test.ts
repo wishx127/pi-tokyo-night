@@ -535,6 +535,32 @@ describe("NeonStudioComponent", () => {
     expect(studio.render(80).join("\n")).toContain("7 Days");
   });
 
+  it("keeps rain measurements current through loading, legend toggles and fullscreen status changes", async () => {
+    const now = Date.now();
+    const status = vi.fn(() => ["status"]);
+    const { studio } = makeStudio({
+      mode: "fullscreen",
+      renderFullscreenStatus: status,
+      loadUsageHistory: async () => ({
+        collectedAt: now,
+        records: [{ timestamp: now, provider: "openai", model: "gpt", tokens: 50 }],
+      }),
+    });
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    const loading = studio.measureRows(80);
+    await Promise.resolve();
+    const loaded = studio.measureRows(80);
+    expect(loaded).toBeGreaterThan(loading);
+    expect(loaded).toBe(studio.render(80).length);
+    status.mockReturnValue(["status", "bottom"]);
+    expect(studio.measureRows(80)).toBe(loaded + 1);
+    studio.handleInput(" ");
+    expect(studio.measureRows(80)).toBe(loaded + 2);
+    expect(studio.measureRows(24)).toBe(studio.render(24).length);
+    studio.dispose();
+  });
+
   it("reuses historical records across rendering and legend interactions", async () => {
     const now = new Date(2026, 2, 10, 12);
     const observed = observeUsageRecords([
