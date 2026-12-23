@@ -236,6 +236,60 @@ describe("TokyoConfigManager validation", () => {
 });
 
 describe("TokyoConfigManager persistence", () => {
+  it("allows a theme save without creating a missing config or migrating legacy settings", async () => {
+    fs.writeFileSync(path.join(tempDir, "settings.json"), '{"pi-tokyo-night":{"panel":false}}');
+    const manager = new TokyoConfigManager();
+    expect(await manager.validateForThemeSave()).toBe(true);
+    expect(fs.readdirSync(tempDir)).toEqual(["settings.json"]);
+    expect(manager.get()).toEqual(DEFAULT_CONFIG);
+  });
+
+  it("checks a theme-only save without reloading external changes or moving the local baseline", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, '{"rainRows":9}');
+    const manager = new TokyoConfigManager();
+    await manager.read();
+    const local = manager.get();
+    fs.writeFileSync(configPath, '{"rainRows":3}');
+    expect(await manager.validateForThemeSave()).toBe(true);
+    expect(manager.get()).toBe(local);
+    expect(manager.hasChanges).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toBe('{"rainRows":3}');
+  });
+
+  it("blocks theme saves once the config becomes unreadable until a successful reload", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, '{"panel":false}');
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    await manager.read(sink);
+    const local = manager.get();
+    fs.writeFileSync(configPath, "{unfinished");
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+    expect(manager.get()).toBe(local);
+    expect(manager.hasChanges).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toBe("{unfinished");
+    fs.writeFileSync(configPath, "{}");
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(sink).toHaveBeenCalledOnce();
+    expect(sink).toHaveBeenCalledWith(expect.any(SyntaxError), "readTokyoConfig");
+    await manager.read(sink);
+    expect(await manager.validateForThemeSave(sink)).toBe(true);
+  });
+
+  it("keeps theme changes temporary when Pi cannot resolve the config path", async () => {
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    const failure = new Error("Agent directory unavailable");
+    getAgentDir.mockImplementationOnce(() => { throw failure; });
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+    expect(sink).toHaveBeenCalledWith(failure, "readTokyoConfig");
+  });
+
   it("merges simultaneous changes from two windows, including individual status modules", async () => {
     const first = new TokyoConfigManager();
     const second = new TokyoConfigManager();
@@ -875,6 +929,7 @@ describe("TokyoConfigManager persistence", () => {
     expect(manager.get()).toEqual(DEFAULT_CONFIG);
     manager.set("panel", false);
     expect(await manager.write(sink)).toBe(false);
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
     expect(manager.blockedFile).toBe("settings.json");
     expect(fs.readFileSync(settingsPath, "utf8")).toBe("{not json");
     expect(fs.readdirSync(tempDir)).toEqual(["settings.json"]);

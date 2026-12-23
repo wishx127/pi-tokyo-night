@@ -83,6 +83,8 @@ Open with `/tokyo-night`. Neon Studio uses Pi's standard custom UI area—not an
 
 Theme previews recolor all of Pi. If a preview pauses Automatic, Studio prompts you to restart Pi on exit to resume following terminal colors.
 
+If a save fails and Studio stays open, press `Esc` to retry or `Ctrl+C` to discard unsaved changes and exit. Settings already saved remain in effect.
+
 The status bar shows the current session. Each time you return to Usage, Neon Studio checks sessions across all projects by default. With a custom Pi session directory, Usage only counts sessions directly in that directory. Both views include reported usage from assistant replies, tools, subagents, cache warmups and summaries. Usage adds input, output and cache writes. The status bar lists cache reads separately. Entries without a known model appear under `Others`.
 
 Imported copies and forks share their earlier usage. If an intermediate session is missing, Neon Studio counts shared entries once only when it can identify a single source.

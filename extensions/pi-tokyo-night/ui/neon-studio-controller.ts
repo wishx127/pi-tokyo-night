@@ -88,7 +88,8 @@ export class NeonStudioController {
   private closing = false;
   private forceClosing = false;
   private closePromise: Promise<boolean> | undefined;
-  private readonly openingConfig: Readonly<TokyoConfig>;
+  private savedConfig: Readonly<TokyoConfig>;
+  private saveFailed = false;
   private readonly persistedTheme: NeonStudioThemeChoice | undefined;
   private selectedTheme: NeonStudioThemeChoice;
   private themeChanged = false;
@@ -97,7 +98,7 @@ export class NeonStudioController {
   constructor(
     private readonly dependencies: NeonStudioControllerDependencies,
   ) {
-    this.openingConfig = dependencies.config.get();
+    this.savedConfig = dependencies.config.get();
     this.persistedTheme = dependencies.persistedThemeChoice;
     this.selectedTheme = dependencies.initialThemeChoice ?? "automatic";
   }
@@ -112,6 +113,10 @@ export class NeonStudioController {
 
   get pendingClose(): Promise<boolean> | undefined {
     return this.closePromise;
+  }
+
+  get canDiscard(): boolean {
+    return this.saveFailed && !this.closing;
   }
 
   changeSetting(
@@ -161,6 +166,30 @@ export class NeonStudioController {
     return this.close(false);
   }
 
+  discardAndClose(): void {
+    if (!this.canDiscard) return;
+    this.closing = true;
+    // Pi tears down the custom component with forceClose() after done().
+    // Keep that close idempotent so it cannot retry a discarded write.
+    this.closePromise = Promise.resolve(false);
+    this.selectedTheme = this.dependencies.initialThemeChoice ?? "automatic";
+    this.themeChanged = false;
+    this.themeSelectionTouched = false;
+    try {
+      this.restoreSavedConfig();
+    } catch {
+      this.safeNotify("Could not restore all live settings. Reload Pi to reapply saved settings.");
+    }
+    this.restoreThemePreview();
+    try {
+      this.dependencies.done();
+    } catch {
+      this.closePromise = undefined;
+      this.closing = false;
+      this.safeNotify("Could not close Neon Studio. Press Ctrl+C to try again.");
+    }
+  }
+
   forceClose(): Promise<void> {
     return this.close(true).then(() => {});
   }
@@ -171,12 +200,13 @@ export class NeonStudioController {
     this.closing = true;
     const reopen = (): void => {
       if (this.forceClosing) return;
+      this.saveFailed = true;
       this.closing = false;
       this.closePromise = undefined;
     };
     const pending = this.persistAndClose().then((result) => {
       if (!result.closeAttempted && this.forceClosing) {
-        if (!result.configSaved) this.restoreOpeningConfig();
+        if (!result.configSaved) this.restoreSavedConfig();
         try {
           this.dependencies.done();
         } catch {
@@ -194,11 +224,20 @@ export class NeonStudioController {
   }
 
   private async persistAndClose(): Promise<NeonStudioCloseResult> {
+    const saveTheme = this.themeChanged ||
+      (this.themeSelectionTouched && this.selectedTheme === "automatic");
     let configSaved = false;
     try {
-      configSaved = this.config.hasChanges
-        ? await this.config.write(this.dependencies.errorSink)
-        : !this.config.blockedFile;
+      if (this.config.hasChanges) {
+        const snapshot = this.config.get();
+        configSaved = await this.config.write(this.dependencies.errorSink);
+        // The theme is written separately and can still fail.
+        if (configSaved) this.savedConfig = snapshot;
+      } else if (saveTheme && !this.forceClosing) {
+        configSaved = await this.config.validateForThemeSave(this.dependencies.errorSink);
+      } else {
+        configSaved = !this.config.blockedFile;
+      }
     } catch {
       configSaved = false;
     }
@@ -211,19 +250,13 @@ export class NeonStudioController {
           : "Could not save Tokyo Night settings. Neon Studio remains open.",
       );
       if (!this.forceClosing) return { saved: false, configSaved, closeAttempted: false };
-      this.restoreOpeningConfig();
+      this.restoreSavedConfig();
     }
 
     let themeResult: NeonStudioThemeResult = { success: true };
     if (this.forceClosing) {
       if (configSaved || sessionOnly) this.restoreThemePreview();
-    } else if (
-      configSaved &&
-      (
-        this.themeChanged ||
-        (this.themeSelectionTouched && this.selectedTheme === "automatic")
-      )
-    ) {
+    } else if (configSaved && saveTheme) {
       try {
         themeResult = this.dependencies.saveTheme(this.selectedTheme);
       } catch (error) {
@@ -252,21 +285,21 @@ export class NeonStudioController {
     return { saved: (configSaved || sessionOnly) && themeResult.success, configSaved, closeAttempted: true };
   }
 
-  private restoreOpeningConfig(): void {
+  private restoreSavedConfig(): void {
     const currentConfig = this.config.get();
     const changedConfigKeys = CONFIG_SNAPSHOT_KEYS.filter(
-      (key) => currentConfig[key] !== this.openingConfig[key],
+      (key) => currentConfig[key] !== this.savedConfig[key],
     );
     const changedStatusKeys = STATUS_MODULE_KEYS.filter(
       (key) =>
-        currentConfig.statusModules[key] !== this.openingConfig.statusModules[key],
+        currentConfig.statusModules[key] !== this.savedConfig.statusModules[key],
     );
 
-    for (const key of CONFIG_SNAPSHOT_KEYS) {
-      this.config.set(key, this.openingConfig[key]);
+    for (const key of changedConfigKeys) {
+      this.config.set(key, this.savedConfig[key]);
     }
-    for (const key of STATUS_MODULE_KEYS) {
-      this.config.setStatusModule(key, this.openingConfig.statusModules[key]);
+    for (const key of changedStatusKeys) {
+      this.config.setStatusModule(key, this.savedConfig.statusModules[key]);
     }
 
     for (const key of changedConfigKeys) {

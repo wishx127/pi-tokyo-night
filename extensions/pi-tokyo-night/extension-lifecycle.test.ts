@@ -171,6 +171,7 @@ afterEach(() => {
 beforeEach(() => {
   vi.spyOn(TokyoConfigManager.prototype, "read").mockResolvedValue(undefined);
   vi.spyOn(TokyoConfigManager.prototype, "write").mockResolvedValue(true);
+  vi.spyOn(TokyoConfigManager.prototype, "validateForThemeSave").mockResolvedValue(true);
 });
 
 describe("Pi theme settings persistence", () => {
@@ -255,6 +256,7 @@ describe("temporary settings", () => {
   beforeEach(() => {
     vi.mocked(TokyoConfigManager.prototype.read).mockRestore();
     vi.mocked(TokyoConfigManager.prototype.write).mockRestore();
+    vi.mocked(TokyoConfigManager.prototype.validateForThemeSave).mockRestore();
     agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "tokyo-night-protected-"));
     vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
     fs.mkdirSync(path.join(agentDir, "extensions"));
@@ -327,6 +329,26 @@ describe("temporary settings", () => {
       await fixture.emit("session_start", { reason: "reload" }, fixture.ctx);
       await fixture.command.handler("off", fixture.ctx);
       expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({ panel: false, rainRows: 9 });
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
+  });
+
+  it("keeps a theme-only preview temporary if the config breaks while Studio is open", async () => {
+    fs.writeFileSync(configPath, '{"panel":true}');
+    const fixture = makeFixture("tui", "theme-only", "tokyo-night-dark");
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+      fixture.customComponent.handleInput("\r");
+      fs.writeFileSync(configPath, "{bad");
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+      expect(fixture.writePiThemeSetting).not.toHaveBeenCalled();
+      expect(fixture.ui.setTheme).toHaveBeenCalledWith(tokyoLightTheme);
+      expect(fixture.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/session only/i), "warning");
+      expect(fs.readFileSync(configPath, "utf8")).toBe("{bad");
     } finally {
       await fixture.emit("session_shutdown", {}, fixture.ctx);
     }
@@ -3687,6 +3709,27 @@ describe("public layout and lifecycle contract", () => {
     expect(fixture.writePiThemeSetting).not.toHaveBeenCalled();
     expect(fixture.ui.setTheme).not.toHaveBeenCalled();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it("discards an unsavable theme without retrying when Pi tears down Studio", async () => {
+    const fixture = makeFixture("tui", "discard", "other-theme");
+    fixture.writePiThemeSetting.mockReturnValue({ success: false, error: "settings write failed" });
+    await fixture.emit("session_start", {}, fixture.ctx);
+    try {
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+      const component = fixture.customComponent;
+      component.handleInput("\r");
+      component.handleInput("\x1b");
+      await vi.waitFor(() => expect(fixture.ui.notify).toHaveBeenCalledWith("settings write failed", "error"));
+      expect(component.render(80).join("\n")).toContain("Ctrl+C");
+      component.handleInput("\x03");
+      await studio;
+      expect(fixture.writePiThemeSetting).toHaveBeenCalledOnce();
+      expect(fixture.ui.setTheme).toHaveBeenLastCalledWith(theme);
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+    }
   });
 
   it("does not persist a fallback when the saved theme is unrelated", async () => {

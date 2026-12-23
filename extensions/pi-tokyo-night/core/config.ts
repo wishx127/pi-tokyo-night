@@ -429,6 +429,19 @@ export class TokyoConfigManager {
     }
   }
 
+  /** Check session-only protection without reloading settings or creating a config file. */
+  async validateForThemeSave(errorSink: ExtensionErrorSink = handleExtensionError): Promise<boolean> {
+    await this.writeTail;
+    if (this.unreadableFile) return false;
+    try {
+      await this.readDestination();
+      return true;
+    } catch (error) {
+      errorSink(error, "readTokyoConfig");
+      return false;
+    }
+  }
+
   /** An explicit /tokyo-night on|off applies even if the local value already matches. */
   write(errorSink: ExtensionErrorSink = handleExtensionError, explicitKey?: "panel"): Promise<boolean> {
     return this.writeWithErrorContext("writeTokyoConfig", errorSink, explicitKey);
@@ -529,9 +542,9 @@ export class TokyoConfigManager {
     }
   }
 
-  private async readDestination(configPath: string) {
+  private async readDestination(configPath?: string) {
     try {
-      const content = await fs.promises.readFile(configPath, "utf8");
+      const content = await fs.promises.readFile(configPath ?? getTokyoConfigPath(), "utf8");
       return { content, settings: parseSettings(content, TOKYO_CONFIG_FILE) };
     } catch (error) {
       if (isMissingFileError(error)) return undefined;
