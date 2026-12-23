@@ -1,5 +1,5 @@
-import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFileSync, createReadStream } from "node:fs";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -524,6 +524,89 @@ describe("summarizeUsageHistory", () => {
       expect(first?.records[0]?.tokens).toBe(15);
       expect(second?.records[0]?.tokens).toBe(25);
     } finally {
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses verified usage lines on append and rechecks edits inside a growing session", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "live.jsonl");
+    const sessionCache = new UsageHistoryCache();
+    const options = { sessionsDirectory, cachePath: null, sessionCache };
+    const header = JSON.stringify({ type: "session", id: "live" }) + "\n";
+    const large = JSON.stringify({ type: "message", message: {
+      role: "toolResult", content: "x".repeat(600 * 1024),
+    } }) + "\n";
+    const entry = (id: string, input: number) => JSON.stringify({
+      type: "usage", id, timestamp: 1, usage: { input },
+    });
+    const initial = (input: number) => header + large + entry("middle", input) + "\n" + large;
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      await writeFile(file, initial(10));
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([10]);
+
+      await appendFile(file, entry("next", 20) + "\n");
+      parse.mockClear();
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([10, 20]);
+      expect(parse).not.toHaveBeenCalledWith(entry("middle", 10));
+      expect(parse).toHaveBeenCalledWith(entry("next", 20));
+
+      // Same file and old boundaries, but a usage value changed in the middle.
+      await writeFile(file, initial(70) + entry("next", 20) + "\n" + entry("last", 30) + "\n");
+      const updated = await readUsageHistory(options);
+      expect(updated?.records.map(r => r.tokens)).toEqual([70, 20, 30]);
+      expect(updated?.records).toEqual((await readUsageHistory({ sessionsDirectory }))?.records);
+      await writeFile(file, header + entry("replacement", 5));
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([5]);
+    } finally {
+      parse.mockRestore();
+      await sessionCache.dispose();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps UTF-8 and usage keys split over reads and completes unfinished lines only once", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "split.jsonl");
+    const sessionCache = new UsageHistoryCache();
+    const options = { sessionsDirectory, cachePath: null, sessionCache };
+    const record = JSON.stringify({
+      type: "usage", timestamp: 1, provider: "test", model: "東京", usage: { input: 13 },
+    });
+    const open = vi.mocked(createReadStream).getMockImplementation()!;
+    vi.mocked(createReadStream).mockImplementation((path, options) =>
+      open(path, { ...(typeof options === "object" ? options : {}), highWaterMark: 2 }));
+    try {
+      await writeFile(file, record + "\r\n" + record.slice(0, -1));
+      expect((await readUsageHistory(options))?.records.map(r => r.model)).toEqual(["東京"]);
+      await appendFile(file, "}\n");
+      expect((await readUsageHistory(options))?.records.map(r => r.model)).toEqual(["東京", "東京"]);
+    } finally {
+      vi.mocked(createReadStream).mockReset();
+      await sessionCache.dispose();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not read byte by byte if a session grows after the initial empty stat", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "empty.jsonl");
+    const open = vi.mocked(createReadStream).getMockImplementation()!;
+    let readSize = 0;
+    try {
+      await writeFile(file, "");
+      vi.mocked(createReadStream).mockImplementationOnce((path, options) => {
+        appendFileSync(file, JSON.stringify({ type: "usage", timestamp: 1, usage: { input: 8 } }) + "\n");
+        const stream = open(path, options);
+        readSize = stream.readableHighWaterMark;
+        return stream;
+      });
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records.map(r => r.tokens)).toEqual([8]);
+      expect(readSize).toBeGreaterThanOrEqual(64 * 1024);
+    } finally {
+      vi.mocked(createReadStream).mockReset();
       await rm(sessionsDirectory, { recursive: true, force: true });
     }
   });

@@ -1,5 +1,5 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   mkdir,
@@ -60,7 +60,9 @@ export interface ReadUsageHistoryOptions {
   sessionCache?: UsageHistoryCache;
 }
 
-type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string };
+// Symbols stay out of the disk cache. Never retain the original message text.
+const sourceDigest = Symbol("sourceDigest");
+type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string; [sourceDigest]?: string };
 
 type SessionUsage = {
   /** Only Pi's custom directory requires a session header. Undefined means unchecked. */
@@ -215,9 +217,7 @@ function parseTimestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function parseSessionEntry(line: string, awaitingHeader: boolean, checkHeader: boolean): Record<string, unknown> | undefined | null {
-  // Avoid parsing large results that did not report usage, even on the first line.
-  if (!checkHeader && !line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) return undefined;
+function parseSessionEntry(line: string, checkHeader: boolean): Record<string, unknown> | undefined | null {
   try {
     const entry: unknown = JSON.parse(line);
     // Like Pi's All list, skip malformed lines but stop at the first non-session entry.
@@ -273,7 +273,10 @@ function parseUsageEntry(entry: Record<string, unknown>): CachedUsageRecord | un
   };
 }
 
-const LARGE_ENTRY_PREFIX_CHARS = 64 * 1024;
+const USAGE_MARKER = Buffer.from('"usage"');
+const LARGE_ENTRY_PREFIX_BYTES = 64 * 1024;
+const SESSION_READ_BYTES = 512 * 1024;
+const SHORT_ROW_BYTES = 512;
 // A nested message in tool details cannot identify the role of the outer
 // message. Discard only unambiguous prefixes, before any nested object.
 const DIRECT_MESSAGE_ROLE_PATTERN =
@@ -313,7 +316,9 @@ async function collectSessionFiles(
 
 async function readSessionFile(
   filePath: string,
+  size: number,
   requireHeader: boolean,
+  previous: readonly CachedUsageRecord[] | undefined,
   signal?: AbortSignal,
 ): Promise<SessionUsage | undefined> {
   if (signal?.aborted) return undefined;
@@ -326,48 +331,52 @@ async function readSessionFile(
   };
   signal?.addEventListener("abort", abortStream, { once: true });
   try {
-    stream = createReadStream(filePath, { encoding: "utf8" });
+    // Even an empty file can grow between stat and open. Keep the default
+    // read size for small files and batch reads for large sessions.
+    stream = createReadStream(filePath, size >= SESSION_READ_BYTES ? { highWaterMark: SESSION_READ_BYTES } : {});
     if (signal?.aborted) {
       stream.destroy();
       return undefined;
     }
-    let line = "";
+    let parts: Buffer[] = [];
+    let pendingBytes = 0;
     let discardLine = false;
     let awaitingHeader = true;
-    const appendChunk = (chunk: string): void => {
-      if (discardLine) return;
-      const prefixLength = line.length;
-      line += chunk;
-      if (
-        !(requireHeader && awaitingHeader) &&
-        prefixLength < LARGE_ENTRY_PREFIX_CHARS && line.length >= LARGE_ENTRY_PREFIX_CHARS &&
-        shouldDiscardLargeLine(line)
-      ) {
-        line = "";
-        discardLine = true;
+    const consume = (line: string, reuse: boolean): boolean => {
+      const checkHeader = requireHeader && awaitingHeader;
+      if (!checkHeader && !line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) {
+        return true;
       }
-    };
-    const finishLine = (): boolean => {
-      if (!discardLine) {
-        const checkHeader = requireHeader && awaitingHeader;
-        const entry = parseSessionEntry(line, awaitingHeader, checkHeader);
-        if (entry === null) return false;
-        if (entry) {
-          if (checkHeader) session.hasSessionHeader = true;
-          if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
-            session.sessionId = entry.id;
-            if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
-          }
-          awaitingHeader = false;
-          const parsed = parseUsageEntry(entry);
-          if (parsed) session.records.push(parsed);
+      // Growth alone cannot rule out edits. Verify the actual row before
+      // reuse. For long or densely packed rows direct parsing costs less.
+      const digest = previous && reuse && !awaitingHeader ? hash("sha256", line, "base64") : undefined;
+      if (digest) {
+        const cached = previous?.[session.records.length];
+        if (cached?.[sourceDigest] === digest) {
+          session.records.push(cached);
+          return true;
         }
-      } else {
-        awaitingHeader = false;
       }
-      line = "";
-      discardLine = false;
+      const entry = parseSessionEntry(line, checkHeader);
+      if (entry === null) return false;
+      if (!entry) return true;
+      if (checkHeader) session.hasSessionHeader = true;
+      if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
+        session.sessionId = entry.id;
+        if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
+      }
+      awaitingHeader = false;
+      const parsed = parseUsageEntry(entry);
+      if (parsed) {
+        if (digest) parsed[sourceDigest] = digest;
+        session.records.push(parsed);
+      }
       return true;
+    };
+
+    const consumeBytes = (line: Buffer): boolean => {
+      if (!awaitingHeader && !line.includes(USAGE_MARKER)) return true;
+      return consume(line.toString("utf8"), line.length <= SHORT_ROW_BYTES);
     };
 
     for await (const chunk of stream) {
@@ -375,20 +384,48 @@ async function readSessionFile(
         stream.destroy();
         return undefined;
       }
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const bytes: Buffer = chunk;
+      // Decode dense runs once. Leave incomplete UTF-8 and JSON at chunk
+      // boundaries to the same byte assembly as large tool results.
+      const first = bytes.indexOf(10);
+      const second = first >= 0 && first < SHORT_ROW_BYTES ? bytes.indexOf(10, first + 1) : -1;
+      const bulkEnd = second >= 0 && second - first <= SHORT_ROW_BYTES ? bytes.lastIndexOf(10) : -1;
       let offset = 0;
-      for (;;) {
-        const newline = text.indexOf("\n", offset);
-        if (newline === -1) {
-          appendChunk(text.slice(offset));
+      while (offset < bytes.length) {
+        if (offset < bulkEnd && !discardLine && !parts.length) {
+          const text = bytes.toString("utf8", offset, bulkEnd + 1);
+          let start = 0;
+          while (start < text.length) {
+            const end = text.indexOf("\n", start);
+            if (!consume(text.slice(start, end), false)) return session;
+            start = end + 1;
+          }
+          offset = bulkEnd + 1;
+          continue;
+        }
+        const newline = bytes.indexOf(10, offset);
+        const part = bytes.subarray(offset, newline < 0 ? bytes.length : newline);
+        if (!discardLine && !(requireHeader && awaitingHeader) &&
+            pendingBytes < LARGE_ENTRY_PREFIX_BYTES && pendingBytes + part.length >= LARGE_ENTRY_PREFIX_BYTES) {
+          const prefix = part.subarray(0, LARGE_ENTRY_PREFIX_BYTES - pendingBytes);
+          discardLine = shouldDiscardLargeLine((parts.length ? Buffer.concat([...parts, prefix]) : prefix).toString("utf8"));
+        }
+        if (newline < 0) {
+          if (!discardLine) {
+            parts.push(part);
+            pendingBytes += part.length;
+          }
           break;
         }
-        appendChunk(text.slice(offset, newline));
-        if (!finishLine()) return session;
+        if (discardLine) awaitingHeader = false;
+        else if (!consumeBytes(parts.length ? Buffer.concat([...parts, part]) : part)) return session;
+        if (parts.length) parts = [];
+        pendingBytes = 0;
+        discardLine = false;
         offset = newline + 1;
       }
     }
-    if (line.length > 0 && !signal?.aborted) finishLine();
+    if (parts.length && !discardLine && !signal?.aborted) consumeBytes(Buffer.concat(parts));
   } catch {
     // Do not cache an empty or partial read under an unchanged fingerprint.
     return undefined;
@@ -629,6 +666,7 @@ async function scanSessionFile(
   filePath: string,
   cached: CachedFileState | undefined,
   requireHeader: boolean,
+  live: boolean,
   signal?: AbortSignal,
 ): Promise<SessionUsage | CachedFileState | undefined> {
   let before: { size: number; mtimeMs: number };
@@ -642,7 +680,8 @@ async function scanSessionFile(
     return cached;
   }
 
-  const parsed = await readSessionFile(filePath, requireHeader, signal);
+  const previous = live && before.size >= SESSION_READ_BYTES ? cached?.records ?? [] : undefined;
+  const parsed = await readSessionFile(filePath, before.size, requireHeader, previous, signal);
   if (!parsed || signal?.aborted) return undefined;
   try {
     const after = cacheFingerprint(await stat(filePath));
@@ -750,7 +789,7 @@ export async function readUsageHistory(
     while (next < files.length && !signal?.aborted) {
       const index = next++;
       const filePath = files[index]!;
-      results[index] = await scanSessionFile(filePath, previous.get(filePath), !!customDirectory, signal);
+      results[index] = await scanSessionFile(filePath, previous.get(filePath), !!customDirectory, !!options.sessionCache, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(files.length, SESSION_SCAN_CONCURRENCY) }, scan));
