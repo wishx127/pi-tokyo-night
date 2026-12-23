@@ -1,7 +1,6 @@
 /** Tokyo Night Extension composition root. */
 
 import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager, type ReadonlyFooterDataProvider, type Theme } from "@earendil-works/pi-coding-agent";
-import type { Model } from "@earendil-works/pi-ai";
 import fs from "node:fs";
 import path from "node:path";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
@@ -46,18 +45,8 @@ import {
   type TokyoNightThemePalette,
 } from "./ui/theme-palette";
 import { WorkingIndicator } from "./ui/working-indicator";
-import {
-  createCodexUsageStore,
-  createKimiUsageStore,
-  fetchKimiUsage,
-  isCodexModel,
-  isKimiModel,
-  isKimiUsageOriginAllowed,
-  nextQuotaRefreshMs,
-  resolveKimiApiKey,
-  type KimiUsageStore,
-} from "./usage";
 import { LiveUsageTracker } from "./usage/live-usage";
+import { QuotaController } from "./usage/quota-controller";
 
 export type TokyoNightMode = "tui" | "rpc" | "json" | "print";
 
@@ -92,9 +81,8 @@ type SessionState = {
   refreshScheduler: RefreshScheduler | undefined;
   renderRecovery: RenderRecoveryCoordinator | undefined;
   terminalRecovery: { dispose(): void } | undefined;
-  quotaRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
+  quota: QuotaController;
   working: WorkingIndicator;
-  kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
   usageHistoryCache: UsageHistoryCache;
   live: LiveUsageTracker;
@@ -103,10 +91,6 @@ type SessionState = {
 };
 
 const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
-const KIMI_POLL_INTERVAL_MS = 60_000;
-const KIMI_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const;
-const KIMI_SNAPSHOT_MAX_AGE_MS = 10 * 60_000;
-
 export const TOKYO_NIGHT_AUTOMATIC_THEME_SETTING =
   "tokyo-night-light/tokyo-night-dark";
 
@@ -221,7 +205,6 @@ export function registerTokyoNightExtension(
   } = {},
 ): void {
   const configManager = new TokyoConfigManager();
-  const codexUsageStore = createCodexUsageStore();
   const observeRecovery = dependencies.observeTerminalRecovery ?? observeTerminalRecovery;
   const errorSink = dependencies.errorSink ?? handleExtensionError;
   let consoleOwner: { identityKey: string; release: () => void } | undefined;
@@ -236,16 +219,6 @@ export function registerTokyoNightExtension(
   let panelSaveTail: Promise<void> | undefined;
   let sessionRetirement = Promise.resolve();
   let startingSession: { identityKey: string; generation: number } | undefined;
-  let activeModel: Model<any> | undefined;
-  let modelRegistry: { getApiKeyForProvider(provider: string): Promise<string | undefined> } | null = null;
-  let kimiPollTimer: ReturnType<typeof setInterval> | undefined;
-  let kimiPollController: AbortController | undefined;
-  let kimiPollGeneration = 0;
-  let kimiPollSession: SessionState | null = null;
-  let kimiPollModel: Model<any> | undefined;
-  let kimiPollFailures = 0;
-  let kimiNextPollAt = 0;
-  let kimiFailureLogged = false;
   const loadPiThemeSetting = dependencies.readPiThemeSetting ?? readPiThemeSetting;
   const savePiThemeSetting = dependencies.writePiThemeSetting ?? writePiThemeSetting;
   const compatibility = dependencies.compatibility ?? evaluatePiCompatibility(VERSION);
@@ -277,25 +250,6 @@ export function registerTokyoNightExtension(
       if (!isStaleExtensionContextError(error)) errorSink(error, "settings warning");
     }
   };
-
-  const stopKimiPolling = (): void => {
-    if (kimiPollTimer !== undefined) clearInterval(kimiPollTimer);
-    kimiPollTimer = undefined;
-    kimiPollController?.abort();
-    kimiPollController = undefined;
-    kimiPollSession = null;
-    kimiPollModel = undefined;
-    kimiPollFailures = 0;
-    kimiNextPollAt = 0;
-    kimiFailureLogged = false;
-    kimiPollGeneration += 1;
-  };
-
-  const canPollKimi = (session: SessionState, model: Model<any> | undefined): boolean =>
-    isCurrent(session) && session.mode === "tui" && session.hasUI &&
-    configManager.get().kimiQuota && configManager.get().statusModules.quota &&
-    session.context.model === model && isKimiModel(model) &&
-    isKimiUsageOriginAllowed(model);
 
   const requestStatusRenderFor = (session: SessionState): void => {
     if (isCurrent(session)) session.requestStatusRender?.();
@@ -365,110 +319,6 @@ export function registerTokyoNightExtension(
     }
   };
 
-  const scheduleQuotaRefresh = (session: SessionState): void => {
-    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
-    session.quotaRefreshTimeout = undefined;
-    const config = configManager.get();
-    if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI || !config.statusModules.quota) return;
-    const snapshot = config.codexQuota && isCodexModel(activeModel)
-      ? codexUsageStore.getSnapshot()
-      : canPollKimi(session, session.context.model) ? session.kimiUsageStore.getSnapshot() : undefined;
-    const delay = nextQuotaRefreshMs(snapshot);
-    if (!Number.isFinite(delay)) return;
-    session.quotaRefreshTimeout = setTimeout(() => {
-      session.quotaRefreshTimeout = undefined;
-      requestStatusRenderFor(session);
-      scheduleQuotaRefresh(session);
-    }, Math.min(delay, 2_147_483_647));
-    session.quotaRefreshTimeout.unref?.();
-  };
-
-  const expireKimiSnapshot = (session: SessionState): void => {
-    const snapshot = session.kimiUsageStore.getSnapshot();
-    if (!snapshot || Date.now() - snapshot.capturedAt < KIMI_SNAPSHOT_MAX_AGE_MS) return;
-    session.kimiUsageStore.clearSnapshot();
-    scheduleQuotaRefresh(session);
-    requestStatusRenderFor(session);
-  };
-
-  const recordKimiFailure = (session: SessionState, error: unknown): void => {
-    const retryDelay = KIMI_RETRY_DELAYS_MS[
-      Math.min(kimiPollFailures, KIMI_RETRY_DELAYS_MS.length - 1)
-    ];
-    kimiPollFailures += 1;
-    kimiNextPollAt = Date.now() + retryDelay;
-    expireKimiSnapshot(session);
-    if (!kimiFailureLogged) {
-      kimiFailureLogged = true;
-      try {
-        errorSink(error, "kimi usage poll");
-      } catch {
-        // Error reporting must not turn a recoverable poll failure into an
-        // unhandled rejection from the detached polling task.
-      }
-    }
-  };
-
-  const pollKimi = async (session: SessionState, model: Model<any>, pollGeneration: number): Promise<void> => {
-    if (pollGeneration !== kimiPollGeneration || kimiPollController !== undefined) return;
-    if (!canPollKimi(session, model)) {
-      if (isCurrent(session)) refreshKimi();
-      return;
-    }
-    if (Date.now() < kimiNextPollAt) {
-      expireKimiSnapshot(session);
-      return;
-    }
-    const controller = new AbortController();
-    kimiPollController = controller;
-    try {
-      const key = await resolveKimiApiKey((provider) => modelRegistry?.getApiKeyForProvider(provider) ?? Promise.resolve(undefined));
-      if (controller.signal.aborted || !canPollKimi(session, model) || pollGeneration !== kimiPollGeneration) return;
-      if (!key) {
-        recordKimiFailure(session, new Error("Kimi credential unavailable"));
-        return;
-      }
-      const result = await fetchKimiUsage(key, controller.signal);
-      if (controller.signal.aborted || !canPollKimi(session, model) || pollGeneration !== kimiPollGeneration) return;
-      if (result.ok) {
-        kimiPollFailures = 0;
-        kimiNextPollAt = 0;
-        kimiFailureLogged = false;
-        session.kimiUsageStore.setSnapshot(result.snapshot);
-        scheduleQuotaRefresh(session);
-        requestStatusRenderFor(session);
-      } else {
-        recordKimiFailure(session, new Error(result.error));
-      }
-    } catch (error) {
-      if (!controller.signal.aborted && canPollKimi(session, model) && pollGeneration === kimiPollGeneration) {
-        recordKimiFailure(session, error);
-      }
-    } finally {
-      if (kimiPollController === controller) kimiPollController = undefined;
-    }
-  };
-  const refreshKimi = (): void => {
-    const session = activeSession;
-    const model = session?.context.model;
-    if (!session || !canPollKimi(session, model)) {
-      stopKimiPolling();
-      if (session?.kimiUsageStore.getSnapshot()) {
-        session.kimiUsageStore.clearSnapshot();
-        scheduleQuotaRefresh(session);
-      }
-      return;
-    }
-    if (kimiPollTimer !== undefined && kimiPollSession === session && kimiPollModel === model) return;
-    stopKimiPolling();
-    const pollGeneration = kimiPollGeneration;
-    kimiPollSession = session;
-    kimiPollModel = model;
-    void pollKimi(session, model!, pollGeneration);
-    kimiPollTimer = setInterval(() => void pollKimi(session, model!, pollGeneration), KIMI_POLL_INTERVAL_MS);
-    kimiPollTimer.unref?.();
-  };
-
   const rainProfileFor = (session: SessionState) =>
     resolveRainRuntimeProfile(configManager.get(), session.working.activity);
 
@@ -508,8 +358,7 @@ export function registerTokyoNightExtension(
     session.working.reset();
     resetBranch(session);
     session.refreshScheduler?.dispose();
-    if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
-    session.quotaRefreshTimeout = undefined;
+    session.quota.dispose();
     session.live.dispose();
   };
 
@@ -557,10 +406,7 @@ export function registerTokyoNightExtension(
     if (session.disposed) return sessionRetirement;
     session.disposed = true;
     clearSessionTimers(session);
-    if (activeSession === session) {
-      activeSession = null;
-      stopKimiPolling();
-    }
+    if (activeSession === session) activeSession = null;
     if (sessionsByIdentity.get(session.identityKey) === session) sessionsByIdentity.delete(session.identityKey);
     teardownSessionUI(session, clearUI);
     let closing: Promise<void> | undefined;
@@ -638,9 +484,9 @@ export function registerTokyoNightExtension(
       try { leafId = session.context.sessionManager.getLeafId(); }
       catch { leafId = undefined; }
       const showQuota = config.statusModules.quota;
-      const codexUsage = showQuota && config.codexQuota ? codexUsageStore.getSnapshot() : undefined;
-      if (showQuota && config.kimiQuota) expireKimiSnapshot(session);
-      const kimiUsage = showQuota && config.kimiQuota ? session.kimiUsageStore.getSnapshot() : undefined;
+      const codexUsage = showQuota && config.codexQuota ? session.quota.codex.getSnapshot() : undefined;
+      if (showQuota && config.kimiQuota) session.quota.expireKimiSnapshot();
+      const kimiUsage = showQuota && config.kimiQuota ? session.quota.kimi.getSnapshot() : undefined;
 
       return session.statusRenderCache.render({
         width: outputWidth,
@@ -663,8 +509,8 @@ export function registerTokyoNightExtension(
           session.branch.cachedBranch,
           thinkingLevel,
           configManager,
-          codexUsageStore,
-          session.kimiUsageStore,
+          session.quota.codex,
+          session.quota.kimi,
           session.live.usage,
           session.live.outputTps,
           (incomplete) => session.live.usageRead(leafId, incomplete),
@@ -849,21 +695,15 @@ export function registerTokyoNightExtension(
   });
   pi.on("after_provider_response", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
-    if (!session || !isCurrent(session) || !configManager.get().codexQuota || !isCodexModel(ctx.model)) return;
-    if (codexUsageStore.captureFromHeaders(event.headers)) {
-      scheduleQuotaRefresh(session);
-      if (configManager.get().statusModules.quota) requestStatusRenderFor(session);
-    }
+    if (!session || !isCurrent(session)) return;
+    session.quota.capture(ctx.model, event.headers);
   });
   pi.on("model_select", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session)) return;
     session.context = ctx;
     session.live.modelChanged();
-    activeModel = event.model;
-    codexUsageStore.clearSnapshot();
-    scheduleQuotaRefresh(session);
-    refreshKimi();
+    session.quota.modelChanged(event.model);
     requestStatusRenderFor(session);
   });
   pi.on("thinking_level_select", async (_event, ctx) => {
@@ -921,14 +761,13 @@ export function registerTokyoNightExtension(
       refreshScheduler: undefined,
       renderRecovery: undefined,
       terminalRecovery: undefined,
-      quotaRefreshTimeout: undefined,
+      quota: new QuotaController({ ...usageOptions, errorSink }),
       working: new WorkingIndicator({
         ui: sessionUI,
         isCurrent: () => isCurrent(session) && session.mode === "tui" && session.hasUI,
         getScheduler: () => session.refreshScheduler,
         applyRainProfile: () => applyRainProfile(session),
       }),
-      kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
       usageHistoryCache: new UsageHistoryCache(),
       live: new LiveUsageTracker(usageOptions),
@@ -940,9 +779,7 @@ export function registerTokyoNightExtension(
     await configManager.read(errorSink);
     if (!isCurrent(session)) return;
     warnTemporarySettings(ctx, session);
-    activeModel = ctx.model;
-    modelRegistry = ctx.modelRegistry;
-    codexUsageStore.clearSnapshot();
+    session.quota.initialize(ctx);
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
 
     try {
@@ -972,7 +809,7 @@ export function registerTokyoNightExtension(
         session.refreshScheduler?.requestRender();
       };
       applyPanelState(session);
-      refreshKimi();
+      session.quota.refreshKimi();
     } catch (error) {
       if (!isStaleExtensionContextError(error)) handleExtensionError(error, "session UI setup");
     }
@@ -1223,13 +1060,13 @@ export function registerTokyoNightExtension(
                 (change.kind === "config" && change.key === "codexQuota") ||
                 (change.kind === "status" && change.key === "quota")
               ) {
-                scheduleQuotaRefresh(studioSession);
+                studioSession.quota.scheduleRefresh();
               }
               if (
                 (change.kind === "config" && change.key === "kimiQuota") ||
                 (change.kind === "status" && change.key === "quota")
               ) {
-                refreshKimi();
+                studioSession.quota.refreshKimi();
               }
               requestStatusRenderFor(studioSession);
             },
