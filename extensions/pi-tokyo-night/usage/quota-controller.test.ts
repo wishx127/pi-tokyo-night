@@ -46,6 +46,38 @@ describe("QuotaController", () => {
     next.controller.dispose();
   });
 
+  it("refreshes the Codex countdown without reading stale Pi context getters", () => {
+    vi.useFakeTimers();
+    const { controller, ctx, requestRender } = fixture("openai-codex");
+    controller.capture(ctx.model, {
+      "x-codex-primary-used-percent": "100",
+      "x-codex-primary-window-minutes": "300",
+      "x-codex-primary-reset-after-seconds": "5",
+    });
+    requestRender.mockClear();
+    const stale = () => { throw new Error("This extension ctx is stale"); };
+    for (const key of ["mode", "hasUI", "model"]) Object.defineProperty(ctx, key, { get: stale });
+    vi.advanceTimersByTime(5_000);
+    expect(requestRender).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    controller.dispose();
+  });
+
+  it("stops Kimi polling if Pi invalidates the context before shutdown", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn());
+    const { controller, ctx, getApiKeyForProvider } = fixture("kimi-coding");
+    controller.refreshKimi();
+    Object.defineProperty(ctx, "model", {
+      get() { throw new Error("This extension ctx is stale"); },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(getApiKeyForProvider).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    controller.dispose();
+  });
+
   it("ignores a late Kimi lookup when the session is retired", async () => {
     vi.useFakeTimers();
     const fetch = vi.fn();

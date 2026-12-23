@@ -1,12 +1,11 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TokyoConfig } from "../core/config";
-import type { ExtensionErrorSink } from "../core/errors";
+import { isStaleExtensionContextError, type ExtensionErrorSink } from "../core/errors";
 import {
   createCodexUsageStore,
   createKimiUsageStore,
   fetchKimiUsage,
   isCodexModel,
-  isKimiModel,
   isKimiUsageOriginAllowed,
   nextQuotaRefreshMs,
   resolveKimiApiKey,
@@ -31,6 +30,7 @@ export class QuotaController {
   readonly codex = createCodexUsageStore();
   readonly kimi = createKimiUsageStore();
   private readonly options: QuotaOptions;
+  private interactive = false;
   private activeModel: SessionModel;
   private modelRegistry?: ExtensionContext["modelRegistry"];
   private quotaRefreshTimeout?: ReturnType<typeof setTimeout>;
@@ -47,6 +47,7 @@ export class QuotaController {
   }
 
   initialize(ctx: ExtensionContext): void {
+    this.interactive = ctx.mode === "tui" && ctx.hasUI;
     this.activeModel = ctx.model;
     this.modelRegistry = ctx.modelRegistry;
     this.codex.clearSnapshot();
@@ -86,24 +87,29 @@ export class QuotaController {
     this.kimiPollGeneration += 1;
   }
 
-  private canPollKimi(model: SessionModel): model is NonNullable<SessionModel> {
-    if (!this.options.isCurrent()) return false;
-    const ctx = this.options.getContext();
+  private currentKimiModel(): SessionModel {
+    if (!this.interactive || !this.options.isCurrent()) return undefined;
     const config = this.options.getConfig();
-    return ctx.mode === "tui" && ctx.hasUI && config.kimiQuota && config.statusModules.quota &&
-      ctx.model === model && isKimiModel(model) && isKimiUsageOriginAllowed(model);
+    if (!config.kimiQuota || !config.statusModules.quota) return undefined;
+    try {
+      const model = this.options.getContext().model;
+      return isKimiUsageOriginAllowed(model) ? model : undefined;
+    } catch (error) {
+      // Pi can invalidate its context before the shutdown event reaches us.
+      if (!isStaleExtensionContextError(error)) throw error;
+      this.dispose();
+      return undefined;
+    }
   }
 
   scheduleRefresh(): void {
     if (this.quotaRefreshTimeout !== undefined) clearTimeout(this.quotaRefreshTimeout);
     this.quotaRefreshTimeout = undefined;
     const config = this.options.getConfig();
-    if (!this.options.isCurrent() || !config.statusModules.quota) return;
-    const ctx = this.options.getContext();
-    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    if (!this.interactive || !this.options.isCurrent() || !config.statusModules.quota) return;
     const snapshot = config.codexQuota && isCodexModel(this.activeModel)
       ? this.codex.getSnapshot()
-      : this.canPollKimi(ctx.model) ? this.kimi.getSnapshot() : undefined;
+      : this.currentKimiModel() ? this.kimi.getSnapshot() : undefined;
     const delay = nextQuotaRefreshMs(snapshot);
     if (!Number.isFinite(delay)) return;
     this.quotaRefreshTimeout = setTimeout(() => {
@@ -142,7 +148,7 @@ export class QuotaController {
 
   private async pollKimi(model: NonNullable<SessionModel>, pollGeneration: number): Promise<void> {
     if (pollGeneration !== this.kimiPollGeneration || this.kimiPollController !== undefined) return;
-    if (!this.canPollKimi(model)) {
+    if (this.currentKimiModel() !== model) {
       if (this.options.isCurrent()) this.refreshKimi();
       return;
     }
@@ -154,13 +160,13 @@ export class QuotaController {
     this.kimiPollController = controller;
     try {
       const key = await resolveKimiApiKey((provider) => this.modelRegistry?.getApiKeyForProvider(provider) ?? Promise.resolve(undefined));
-      if (controller.signal.aborted || !this.canPollKimi(model) || pollGeneration !== this.kimiPollGeneration) return;
+      if (controller.signal.aborted || this.currentKimiModel() !== model || pollGeneration !== this.kimiPollGeneration) return;
       if (!key) {
         this.recordKimiFailure(new Error("Kimi credential unavailable"));
         return;
       }
       const result = await fetchKimiUsage(key, controller.signal);
-      if (controller.signal.aborted || !this.canPollKimi(model) || pollGeneration !== this.kimiPollGeneration) return;
+      if (controller.signal.aborted || this.currentKimiModel() !== model || pollGeneration !== this.kimiPollGeneration) return;
       if (result.ok) {
         this.kimiPollFailures = 0;
         this.kimiNextPollAt = 0;
@@ -172,7 +178,7 @@ export class QuotaController {
         this.recordKimiFailure(new Error(result.error));
       }
     } catch (error) {
-      if (!controller.signal.aborted && this.canPollKimi(model) && pollGeneration === this.kimiPollGeneration) {
+      if (!controller.signal.aborted && this.currentKimiModel() === model && pollGeneration === this.kimiPollGeneration) {
         this.recordKimiFailure(error);
       }
     } finally {
@@ -181,8 +187,8 @@ export class QuotaController {
   }
 
   refreshKimi(): void {
-    const model = this.options.getContext().model;
-    if (!this.canPollKimi(model)) {
+    const model = this.currentKimiModel();
+    if (!model) {
       this.stopKimiPolling();
       if (this.kimi.getSnapshot()) {
         this.kimi.clearSnapshot();
