@@ -65,8 +65,8 @@ const sourceDigest = Symbol("sourceDigest");
 type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string; [sourceDigest]?: string };
 
 type SessionUsage = {
-  /** Only Pi's custom directory requires a session header. Undefined means unchecked. */
-  hasSessionHeader?: boolean;
+  /** Only check Pi's session header and names for a custom directory. */
+  validSessionMetadata?: boolean;
   sessionId?: string;
   parentSession?: string;
   records: CachedUsageRecord[];
@@ -274,6 +274,7 @@ function parseUsageEntry(entry: Record<string, unknown>): CachedUsageRecord | un
 }
 
 const USAGE_MARKER = Buffer.from('"usage"');
+const SESSION_INFO_MARKER = Buffer.from('"session_info"');
 const LARGE_ENTRY_PREFIX_BYTES = 64 * 1024;
 const SESSION_READ_BYTES = 512 * 1024;
 const SHORT_ROW_BYTES = 512;
@@ -323,7 +324,7 @@ async function readSessionFile(
 ): Promise<SessionUsage | undefined> {
   if (signal?.aborted) return undefined;
   const session: SessionUsage = { records: [] };
-  if (requireHeader) session.hasSessionHeader = false;
+  if (requireHeader) session.validSessionMetadata = false;
 
   let stream: ReturnType<typeof createReadStream> | undefined;
   const abortStream = (): void => {
@@ -344,7 +345,8 @@ async function readSessionFile(
     let awaitingHeader = true;
     const consume = (line: string, reuse: boolean): boolean => {
       const checkHeader = requireHeader && awaitingHeader;
-      if (!checkHeader && !line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) {
+      if (!checkHeader && !line.includes('"usage"') &&
+          !(awaitingHeader && line.includes('"session"')) && !(requireHeader && line.includes('"session_info"'))) {
         return true;
       }
       // Growth alone cannot rule out edits. Verify the actual row before
@@ -360,7 +362,13 @@ async function readSessionFile(
       const entry = parseSessionEntry(line, checkHeader);
       if (entry === null) return false;
       if (!entry) return true;
-      if (checkHeader) session.hasSessionHeader = true;
+      if (checkHeader) session.validSessionMetadata = true;
+      // Pi's /resume skips the whole session if name?.trim() would fail.
+      if (requireHeader && entry.type === "session_info" && entry.name != null && typeof entry.name !== "string") {
+        session.validSessionMetadata = false;
+        session.records.length = 0;
+        return false;
+      }
       if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
         session.sessionId = entry.id;
         if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
@@ -375,7 +383,7 @@ async function readSessionFile(
     };
 
     const consumeBytes = (line: Buffer): boolean => {
-      if (!awaitingHeader && !line.includes(USAGE_MARKER)) return true;
+      if (!awaitingHeader && !line.includes(USAGE_MARKER) && !(requireHeader && line.includes(SESSION_INFO_MARKER))) return true;
       return consume(line.toString("utf8"), line.length <= SHORT_ROW_BYTES);
     };
 
@@ -485,7 +493,7 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     cache.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
-      hasSessionHeader: typeof entry.hasSessionHeader === "boolean" ? entry.hasSessionHeader : undefined,
+      validSessionMetadata: typeof entry.validSessionMetadata === "boolean" ? entry.validSessionMetadata : undefined,
       sessionId: entry.sessionId,
       parentSession: entry.parentSession,
       records: entry.records,
@@ -675,7 +683,7 @@ async function scanSessionFile(
   } catch {
     return undefined;
   }
-  if (cached && (cached.hasSessionHeader !== undefined) === requireHeader &&
+  if (cached && (cached.validSessionMetadata !== undefined) === requireHeader &&
       cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
     return cached;
   }
@@ -809,7 +817,7 @@ export async function readUsageHistory(
   for (const [index, filePath] of files.entries()) {
     const result = results[index];
     if (!result) continue;
-    if (result.hasSessionHeader !== false) sessions.set(sessionPath(resolve(filePath)), result);
+    if (result.validSessionMetadata !== false) sessions.set(sessionPath(resolve(filePath)), result);
     if ("mtimeMs" in result) current.set(filePath, result);
   }
 

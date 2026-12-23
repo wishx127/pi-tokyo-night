@@ -948,6 +948,36 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
+  it("excludes a whole custom session when Pi cannot read its name, even after a valid reply", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => directory };
+    const options = { sessionManager, sessionCache };
+    const info = (name: unknown) => JSON.stringify({ type: "session_info", name });
+    try {
+      const invalid = [123, 0, true, false, {}, []];
+      for (const [i, name] of invalid.entries()) {
+        const id = `bad-${i}`;
+        await writeFile(join(directory, `${id}.jsonl`), session(id) + info(name) + "\n" + info("later") + "\n");
+      }
+      const valid = join(directory, "valid.jsonl");
+      const names = ["name", "", null, undefined].map(info).join("\n");
+      const nested = JSON.stringify({ type: "custom", data: { type: "session_info", name: 0 } });
+      await writeFile(valid, session("valid") + names + "\n" + nested + "\n");
+      const first = await readUsageHistory(options);
+      expect(first?.records.map(record => record.tokens)).toEqual([17]);
+      expect((await readUsageHistory(options))?.records).toBe(first?.records);
+
+      // The last line without a newline uses the byte path outside the dense run.
+      await appendFile(valid, info(false));
+      expect((await readUsageHistory(options))?.records).toEqual([]);
+      expect((await readUsageHistory({ sessionsDirectory: directory }))?.records).toHaveLength(invalid.length + 1);
+    } finally {
+      await sessionCache.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("counts the same Pi usage sources as the status bar once across forks and imports", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const original = join(sessionsDirectory, "main.jsonl");
