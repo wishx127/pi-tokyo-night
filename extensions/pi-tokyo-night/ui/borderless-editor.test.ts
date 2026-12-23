@@ -179,6 +179,51 @@ describe("BorderlessEditor scroll hints", () => {
 });
 
 describe("BorderlessEditor short terminals", () => {
+  it.each(["regular", "fullscreen"] as const)("reuses a stable folded paste height in %s mode", (mode) => {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows: 12 } };
+    let workingRows = 0;
+    const { editor, config } = makeEditor(true, true, tui, () => ["status", "bottom"], 0, () => workingRows);
+    config.get.mockReturnValue(config.get());
+    editor.setText("draft ".repeat(60));
+    editor.handleInput("\x1b[200~" + "y".repeat(1001) + "\x1b[201~");
+    expect(editor.getText()).toContain("[paste #");
+    const height = editor.render(120).length;
+    const native = vi.spyOn(EditorProto, "render");
+    try {
+      for (let tick = 0; tick < 25; tick++) expect(editor.measureRows(120)).toBe(height);
+      expect(native).not.toHaveBeenCalled();
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+      workingRows = 4;
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+      tui.terminal.rows = 35;
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    } finally {
+      native.mockRestore();
+    }
+  });
+
+  it("remeasures when deletion and undo change a paste marker without changing its label", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 35 } };
+    const { editor, config } = makeEditor(true, true, tui);
+    config.get.mockReturnValue(config.get());
+    const prefix = "x".repeat(14);
+    const suffix = "z".repeat(20);
+    editor.setText(suffix);
+    editor.handleInput("\x01"); // Home
+    editor.insertTextAtCursor(prefix);
+    editor.handleInput("\x1b[200~" + "y".repeat(1001) + "\x1b[201~");
+    const draft = editor.getText();
+    editor.render(40);
+    editor.handleInput("\x7f");
+    editor.insertTextAtCursor(draft.slice(prefix.length, -suffix.length));
+    expect(editor.getText()).toBe(draft);
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    editor.handleInput("\x1f"); // Undo the insertion and deletion before the next frame.
+    editor.handleInput("\x1f");
+    expect(editor.getText()).toBe(draft);
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+  });
+
   it("rechecks wrapping after a live paste marker becomes ordinary text", () => {
     const tui = { requestRender: vi.fn(), terminal: { rows: 35 } };
     const { editor, config } = makeEditor(true, true, tui);

@@ -105,6 +105,18 @@ export class BorderlessEditor extends CustomEditor {
     this.measuredInput = undefined;
   }
 
+  setText(text: string): void {
+    // Pi clears folded pastes even if the replacement has the same label.
+    this.measuredInput = undefined;
+    super.setText(text);
+  }
+
+  handleInput(data: string): void {
+    // Deletion and undo can change which labels are atomic between renders.
+    if (this.measuredInput?.text.includes("[paste #")) this.measuredInput = undefined;
+    super.handleInput(data);
+  }
+
   /** Reuse only the input height. Pi still paints the cursor and handles scrolling. */
   measureRows(width: number): number {
     const cached = this.measuredInput;
@@ -245,14 +257,10 @@ export class BorderlessEditor extends CustomEditor {
     const { editorFrame, panel } = this.dependencies.config.get();
     if (Number.isFinite(rows) && rows > 0) {
       if (panel && lines.length <= rows && this.isShowingAutocomplete?.() === false) {
-        // A live paste marker wraps differently from the same literal text.
-        const text = this.getText();
-        if (!text.includes("[paste #")) {
-          this.measuredInput = {
-            width, rows, fullscreen, promptWidth, padding: this.getPaddingX?.() ?? 0,
-            config: this.dependencies.config.get(), text, height: lines.length,
-          };
-        }
+        this.measuredInput = {
+          width, rows, fullscreen, promptWidth, padding: this.getPaddingX?.() ?? 0,
+          config: this.dependencies.config.get(), text: this.getText(), height: lines.length,
+        };
       }
       // Rain owns the shared top edge when enabled. Fullscreen also reserves
       // one transcript row and a spacer above the widgets.
