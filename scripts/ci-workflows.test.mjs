@@ -106,7 +106,7 @@ describe("CI validation and publication", () => {
     )).toBe(false);
   });
 
-  it("keeps validation read-only and publication credentials confined to the publisher", () => {
+  it("keeps validation read-only and confines OIDC to the publisher", () => {
     const shared = readWorkflow("pi-checks.yml");
     const compatibility = readWorkflow("compatibility.yml");
     const publish = readWorkflow("publish.yml");
@@ -116,15 +116,27 @@ describe("CI validation and publication", () => {
     expect(publish.permissions).toEqual({ contents: "read" });
     expect(compatibility.jobs.checks.secrets).toBeUndefined();
     expect(publish.jobs.checks.secrets).toBeUndefined();
+    expect(publish.jobs.checks.permissions?.["id-token"]).toBeUndefined();
     expect(publish.jobs.publish.permissions).toEqual({
       "id-token": "write",
       contents: "read",
     });
-    expect(publish.jobs.publish.steps.find((step) =>
-      step.run === "npm publish --provenance --access public"
-    )?.env).toEqual({ NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" });
     expect(publish.jobs.publish.steps.some((step) =>
       step.name === "Verify release metadata and Gallery media"
     )).toBe(true);
+  });
+
+  it("publishes directly to npm with trusted publishing and no stored token", () => {
+    const publish = readWorkflow("publish.yml");
+    const { steps } = publish.jobs.publish;
+
+    expect(JSON.stringify(publish)).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN/);
+    expect(steps.find((step) => step.uses?.startsWith("actions/setup-node@"))?.with)
+      .toMatchObject({
+        "node-version": "24",
+        "registry-url": "https://registry.npmjs.org",
+        "package-manager-cache": false,
+      });
+    expect(steps).toContainEqual({ run: "npm publish --provenance --access public" });
   });
 });
