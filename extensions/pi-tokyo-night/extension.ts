@@ -1,13 +1,10 @@
 /** Tokyo Night Extension composition root. */
 
-import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager, type ReadonlyFooterDataProvider, type Theme } from "@earendil-works/pi-coding-agent";
-import fs from "node:fs";
-import path from "node:path";
+import { VERSION, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager, type ReadonlyFooterDataProvider, type Theme } from "@earendil-works/pi-coding-agent";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { readUsageHistory, UsageHistoryCache } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
 import { installConsoleBridge } from "./core/console-bridge";
-import { detectTerminalTheme } from "./core/terminal-theme";
 import { observeTerminalRecovery } from "./core/terminal-recovery";
 import { EXT_PREFIX, flushConsoleLogWrites, flushErrorLogWrites } from "./core/error-log";
 import {
@@ -26,12 +23,7 @@ import { RainPanelComponent } from "./rain/rain-panel";
 import { resolveRainRuntimeProfile } from "./rain/rain-profile";
 import { BorderlessEditor, type BorderlessEditorDependencies } from "./ui/borderless-editor";
 import { NeonStudioComponent } from "./ui/neon-studio";
-import {
-  NeonStudioController,
-  type NeonStudioConfigChange,
-  type NeonStudioThemeChoice,
-  type NeonStudioThemeResult,
-} from "./ui/neon-studio-controller";
+import { NeonStudioController, type NeonStudioConfigChange } from "./ui/neon-studio-controller";
 import { buildStatusLines } from "./ui/status-bar";
 import { StatusRenderCache } from "./ui/status-render-cache";
 import { RefreshScheduler } from "./ui/refresh-scheduler";
@@ -40,6 +32,7 @@ import {
   getFrameContentWidth,
   renderFrameSegment,
 } from "./ui/frame-layout";
+import { createThemeController, readPiThemeSetting, writePiThemeSetting } from "./ui/theme-controller";
 import {
   createTokyoNightPalette,
   type TokyoNightThemePalette,
@@ -90,80 +83,12 @@ type SessionState = {
   requestStatusRender: (() => void) | undefined;
 };
 
-const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
-export const TOKYO_NIGHT_AUTOMATIC_THEME_SETTING =
-  "tokyo-night-light/tokyo-night-dark";
-
-export interface PiThemeSettingResult {
-  success: boolean;
-  error?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function readPiThemeSetting(agentDir = getAgentDir()): string | undefined {
-  try {
-    const parsed: unknown = JSON.parse(
-      fs.readFileSync(path.join(agentDir, "settings.json"), "utf-8"),
-    );
-    return isRecord(parsed) && typeof parsed.theme === "string"
-      ? parsed.theme
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function writePiThemeSetting(
-  themeSetting: string | undefined,
-  agentDir = getAgentDir(),
-): PiThemeSettingResult {
-  const settingsPath = path.join(agentDir, "settings.json");
-  let temporaryPath: string | undefined;
-  try {
-    let settings: Record<string, unknown> = {};
-    try {
-      const parsed: unknown = JSON.parse(
-        fs.readFileSync(settingsPath, "utf-8"),
-      );
-      if (!isRecord(parsed)) {
-        throw new Error("settings.json must contain an object");
-      }
-      settings = parsed;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-
-    const nextSettings = { ...settings };
-    if (themeSetting === undefined) delete nextSettings.theme;
-    else nextSettings.theme = themeSetting;
-
-    fs.mkdirSync(agentDir, { recursive: true });
-    temporaryPath = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(
-      temporaryPath,
-      JSON.stringify(nextSettings, null, 2),
-      "utf-8",
-    );
-    fs.renameSync(temporaryPath, settingsPath);
-    temporaryPath = undefined;
-    return { success: true };
-  } catch (error) {
-    if (temporaryPath) {
-      try {
-        fs.unlinkSync(temporaryPath);
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    return {
-      success: false,
-      error: `Could not update ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-}
+export {
+  TOKYO_NIGHT_AUTOMATIC_THEME_SETTING,
+  readPiThemeSetting,
+  writePiThemeSetting,
+  type PiThemeSettingResult,
+} from "./ui/theme-controller";
 
 export function shouldRunRainAnimation(mode: TokyoNightMode, panelEnabled: boolean): boolean {
   return mode === "tui" && panelEnabled;
@@ -860,184 +785,17 @@ export function registerTokyoNightExtension(
         ctx.ui.notify("Neon Studio is already open.", "info");
         return;
       }
-      const themeNameFor = (choice: "dark" | "light"): string =>
-        choice === "dark" ? "tokyo-night-dark" : "tokyo-night-light";
-      const configuredTheme = loadPiThemeSetting();
-      const activeThemeChoice: NeonStudioThemeChoice | undefined =
-        ctx.ui.theme.name === "tokyo-night-dark"
-          ? "dark"
-          : ctx.ui.theme.name === "tokyo-night-light"
-            ? "light"
-            : undefined;
-      const persistedThemeChoice: NeonStudioThemeChoice | undefined =
-        configuredTheme === TOKYO_NIGHT_AUTOMATIC_THEME_SETTING
-          ? "automatic"
-          : configuredTheme === "tokyo-night-dark"
-            ? "dark"
-            : configuredTheme === "tokyo-night-light"
-              ? "light"
-              : undefined;
-      const initialThemeChoice: NeonStudioThemeChoice =
-        persistedThemeChoice === "automatic"
-          ? "automatic"
-          : activeThemeChoice ?? persistedThemeChoice ?? "automatic";
-      const openingThemeName = ctx.ui.theme.name;
-      const openingTheme = openingThemeName
-        ? ctx.ui.getTheme(openingThemeName)
-        : undefined;
-      const previewThemes = {
-        dark: ctx.ui.getTheme(themeNameFor("dark")),
-        light: ctx.ui.getTheme(themeNameFor("light")),
-      };
-      let automaticPreviewRevision = 0;
-      let automaticPreviewPending = false;
-      let automaticRestartNotice: string | undefined;
-      const applyPreview = (preview: Theme): NeonStudioThemeResult => {
-        // Applying even the same Theme instance disables Pi's terminal color tracking.
-        if (ctx.ui.theme.name === preview.name) return { success: true };
-        const result = ctx.ui.setTheme(preview);
-        if (result.success && persistedThemeChoice === "automatic") {
-          automaticRestartNotice = "Theme preview paused Automatic. Restart Pi to follow terminal theme changes again.";
-        }
-        return result;
-      };
-      const restoreOpeningTheme = (): NeonStudioThemeResult => {
-        automaticPreviewRevision += 1;
-        automaticPreviewPending = false;
-        return openingTheme ? applyPreview(openingTheme) : { success: true };
-      };
-      let automaticPreviewTheme: Theme | undefined;
-      let previewAutomaticTheme: (() => void) | undefined;
-      const previewTheme = (
-        choice: NeonStudioThemeChoice,
-      ): NeonStudioThemeResult => {
-        if (choice === "automatic") {
-          previewAutomaticTheme?.();
-          return { success: true };
-        }
-
-        automaticPreviewRevision += 1;
-        automaticPreviewPending = false;
-        const preview: Theme | undefined = choice === "dark"
-          ? previewThemes.dark
-          : previewThemes.light;
-        if (!preview) {
-          return {
-            success: false,
-            error: `Theme ${choice === "dark"
-              ? themeNameFor("dark")
-              : themeNameFor("light")} is not available.`,
-          };
-        }
-        return openingTheme ? applyPreview(preview) : { success: true };
-      };
-      const saveTheme = (
-        choice: NeonStudioThemeChoice,
-      ): NeonStudioThemeResult => {
-        if (choice !== "automatic") {
-          const themeName = themeNameFor(choice);
-          const persisted = savePiThemeSetting(themeName);
-          if (!persisted.success) return persisted;
-
-          const rollbackFixedSetting = (
-            applyError: string,
-          ): NeonStudioThemeResult => {
-            try {
-              const rollback = savePiThemeSetting(configuredTheme);
-              return {
-                success: false,
-                error: rollback.success
-                  ? applyError
-                  : `${applyError} ${rollback.error ?? "Could not restore the previous theme setting."}`,
-              };
-            } catch (error) {
-              return {
-                success: false,
-                error: `${applyError} Could not restore the previous theme setting: ${error instanceof Error ? error.message : String(error)}`,
-              };
-            }
-          };
-
-          let applied: NeonStudioThemeResult;
-          try {
-            applied = ctx.ui.setTheme(themeName);
-          } catch (error) {
-            return rollbackFixedSetting(
-              error instanceof Error ? error.message : String(error),
-            );
-          }
-          if (applied.success) automaticRestartNotice = undefined;
-          return applied.success
-            ? applied
-            : rollbackFixedSetting(
-                applied.error ?? `Could not apply ${themeName}.`,
-              );
-        }
-        if (automaticPreviewPending) {
-          const restored = restoreOpeningTheme();
-          if (!restored.success) return restored;
-        } else if (openingTheme && automaticPreviewTheme) {
-          const applied = applyPreview(automaticPreviewTheme);
-          if (!applied.success) return applied;
-        }
-        if (configuredTheme === TOKYO_NIGHT_AUTOMATIC_THEME_SETTING) {
-          return { success: true };
-        }
-        const result = savePiThemeSetting(
-          TOKYO_NIGHT_AUTOMATIC_THEME_SETTING,
-        );
-        if (result.success) {
-          automaticRestartNotice = "Automatic Tokyo Night saved. Restart Pi to keep following terminal theme changes.";
-        }
-        return result;
-      };
-
       let studioController: NeonStudioController | null = null;
+      const themeController = createThemeController({
+        ui: ctx.ui,
+        readPiThemeSetting: loadPiThemeSetting,
+        writePiThemeSetting: savePiThemeSetting,
+        isCurrent: () => isCurrent(studioSession),
+        isAutomatic: () => studioController?.themeChoice === "automatic",
+      });
       const studioComponent = { current: undefined as NeonStudioComponent | undefined };
       try {
         await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-          previewAutomaticTheme = () => {
-            const revision = ++automaticPreviewRevision;
-            automaticPreviewPending = true;
-            automaticPreviewTheme = undefined;
-            void detectTerminalTheme(tui, {
-              timeoutMs: AUTOMATIC_THEME_QUERY_TIMEOUT_MS,
-            }).then(({ scheme }) => {
-              if (revision !== automaticPreviewRevision) return;
-              automaticPreviewPending = false;
-              if (
-                !isCurrent(studioSession) ||
-                studioController?.themeChoice !== "automatic"
-              ) return;
-
-              const preview = previewThemes[scheme];
-              if (!preview) {
-                ctx.ui.notify(
-                  `Theme ${themeNameFor(scheme)} is not available.`,
-                  "error",
-                );
-                return;
-              }
-              automaticPreviewTheme = preview;
-              if (!openingTheme || ctx.ui.theme.name === preview.name) {
-                tui.requestRender();
-                return;
-              }
-              const result = applyPreview(preview);
-              if (!result.success) {
-                ctx.ui.notify(
-                  result.error ?? `Could not preview ${themeNameFor(scheme)}.`,
-                  "error",
-                );
-              }
-            }).catch((error) => {
-              if (revision !== automaticPreviewRevision) return;
-              automaticPreviewPending = false;
-              if (!isStaleExtensionContextError(error)) {
-                handleExtensionError(error, "Automatic theme preview");
-              }
-            });
-          };
           studioController = new NeonStudioController({
             config: configManager,
             errorSink,
@@ -1070,11 +828,11 @@ export function registerTokyoNightExtension(
               }
               requestStatusRenderFor(studioSession);
             },
-            previewTheme,
-            saveTheme,
-            restoreTheme: restoreOpeningTheme,
-            initialThemeChoice,
-            persistedThemeChoice,
+            previewTheme: themeController.previewTheme,
+            saveTheme: themeController.saveTheme,
+            restoreTheme: themeController.restoreTheme,
+            initialThemeChoice: themeController.initialThemeChoice,
+            persistedThemeChoice: themeController.persistedThemeChoice,
             done: () => done(undefined),
           });
           activeNeonStudio = {
@@ -1082,18 +840,13 @@ export function registerTokyoNightExtension(
             controller: studioController,
             component: null,
           };
-          if (
-            studioController.themeChoice === "automatic" &&
-            persistedThemeChoice === "automatic"
-          ) {
-            previewAutomaticTheme();
-          }
+          themeController.attach(tui);
           studioComponent.current = new NeonStudioComponent(tui, theme, studioController, {
             renderFullscreenStatus:
               studioSession.resources.renderFullscreenStatus ?? undefined,
-            previewThemes,
-            getTheme: openingTheme ? () => ctx.ui.theme : undefined,
-            getAutomaticTheme: () => automaticPreviewTheme,
+            previewThemes: themeController.previewThemes,
+            getTheme: themeController.getTheme,
+            getAutomaticTheme: themeController.getAutomaticTheme,
             loadUsageHistory: (signal) => readUsageHistory({
               signal,
               sessionManager: studioSession.context.sessionManager,
@@ -1103,19 +856,11 @@ export function registerTokyoNightExtension(
           activeNeonStudio.component = studioComponent.current;
           return studioComponent.current;
         });
-        if (automaticRestartNotice && isCurrent(studioSession)) {
-          try {
-            ctx.ui.notify(automaticRestartNotice, "info");
-          } catch (error) {
-            if (!isStaleExtensionContextError(error)) handleExtensionError(error, "Automatic theme notification");
-          }
-        }
+        themeController.notifyOnClose();
         warnTemporarySettings(ctx, studioSession);
       } finally {
         studioComponent.current?.dispose();
-        automaticPreviewRevision += 1;
-        automaticPreviewPending = false;
-        previewAutomaticTheme = undefined;
+        themeController.dispose();
         if (activeNeonStudio?.controller === studioController) {
           const studio = activeNeonStudio;
           activeNeonStudio = null;
