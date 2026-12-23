@@ -5,7 +5,6 @@ import type { Model } from "@earendil-works/pi-ai";
 import fs from "node:fs";
 import path from "node:path";
 import type { EditorOptions, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { Text } from "@earendil-works/pi-tui";
 import { readUsageHistory, UsageHistoryCache } from "./analytics/usage-history";
 import { TokyoConfigManager } from "./core/config";
 import { installConsoleBridge } from "./core/console-bridge";
@@ -22,14 +21,10 @@ import {
   isFullscreenTui,
   requestHostRender,
   type PiCompatibility,
-  resolveWorkingIndicatorSetter,
 } from "./core/pi-compat";
 import { RainAnimationManager } from "./rain/rain-manager";
 import { RainPanelComponent } from "./rain/rain-panel";
-import {
-  resolveRainRuntimeProfile,
-  type RainActivity,
-} from "./rain/rain-profile";
+import { resolveRainRuntimeProfile } from "./rain/rain-profile";
 import { BorderlessEditor, type BorderlessEditorDependencies } from "./ui/borderless-editor";
 import { NeonStudioComponent } from "./ui/neon-studio";
 import {
@@ -50,7 +45,7 @@ import {
   createTokyoNightPalette,
   type TokyoNightThemePalette,
 } from "./ui/theme-palette";
-import { renderWorkingText } from "./ui/working-shimmer";
+import { WorkingIndicator } from "./ui/working-indicator";
 import {
   createCodexUsageStore,
   createKimiUsageStore,
@@ -71,23 +66,6 @@ type BranchState = {
   cacheTime: number;
   requestController?: AbortController;
   unsubscribe?: () => void;
-};
-
-type WorkingPhase = "waiting" | "thinking" | "streaming";
-type WorkingTool = { name: string; startedAt: number };
-type NativeWorkingState = {
-  active: boolean;
-  phase: WorkingPhase;
-  phaseStartedAt: number | undefined;
-  activeTools: Map<string, WorkingTool>;
-  stopAnimation: (() => void) | undefined;
-  indicatorConfigured: boolean;
-  indicatorOwned: boolean;
-  indicatorThemeName: string | undefined;
-  lastMessage: string | undefined;
-  frame: number;
-  pendingFrame: number | undefined;
-  setIndicator: ReturnType<typeof resolveWorkingIndicatorSetter>;
 };
 
 type SessionUIResources = {
@@ -115,7 +93,7 @@ type SessionState = {
   renderRecovery: RenderRecoveryCoordinator | undefined;
   terminalRecovery: { dispose(): void } | undefined;
   quotaRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
-  working: NativeWorkingState;
+  working: WorkingIndicator;
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
   usageHistoryCache: UsageHistoryCache;
@@ -123,17 +101,6 @@ type SessionState = {
   context: ExtensionContext;
   requestStatusRender: (() => void) | undefined;
 };
-
-const WORKING_ANIMATION_INTERVAL_MS = 100;
-const TOKYO_WORKING_GLYPHS = Object.freeze([
-  "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
-] as const);
-
-function renderTokyoWorkingFrame(theme: Theme | undefined, frame: number): string {
-  const palette = theme ? createTokyoNightPalette(theme) : undefined;
-  const glyph = TOKYO_WORKING_GLYPHS[frame];
-  return palette?.fg("workingText", glyph) ?? glyph;
-}
 
 const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
 const KIMI_POLL_INTERVAL_MS = 60_000;
@@ -339,122 +306,6 @@ export function registerTokyoNightExtension(
     session.refreshScheduler?.requestRender();
   };
 
-  const stopWorking = (session: SessionState): void => {
-    session.working.stopAnimation?.();
-    session.working.stopAnimation = undefined;
-    session.working.pendingFrame = undefined;
-  };
-  const resetWorking = (session: SessionState): void => {
-    stopWorking(session);
-    session.working.active = false;
-    session.working.phase = "waiting";
-    session.working.phaseStartedAt = undefined;
-    session.working.activeTools.clear();
-    session.working.indicatorConfigured = false;
-    session.working.indicatorOwned = false;
-    session.working.indicatorThemeName = undefined;
-    session.working.lastMessage = undefined;
-  };
-  const formatDuration = (milliseconds: number): string => {
-    const quantizedMilliseconds = Math.floor(Math.max(0, milliseconds) / 100) * 100;
-    const seconds = quantizedMilliseconds / 1000;
-    if (seconds < 60) return `${seconds.toFixed(1)}s`;
-    const minutes = Math.floor(seconds / 60);
-    return `${minutes}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
-  };
-  const workingMessage = (session: SessionState): string => {
-    const { working } = session;
-    const theme = session.ui.theme;
-    const palette = theme ? createTokyoNightPalette(theme) : undefined;
-    const tool = working.activeTools.values().next().value as WorkingTool | undefined;
-    if (tool) {
-      const elapsedMs = Date.now() - tool.startedAt;
-      const extra = working.activeTools.size > 1 ? ` +${working.activeTools.size - 1}` : "";
-      const message = `Using tools · ${tool.name} ${formatDuration(elapsedMs)}${extra}`;
-      return palette
-        ? renderWorkingText(message, "pulse", elapsedMs, palette)
-        : message;
-    }
-    const label = working.phase[0].toUpperCase() + working.phase.slice(1);
-    const elapsedMs = working.phaseStartedAt === undefined ? 0 : Date.now() - working.phaseStartedAt;
-    const message = `${label} ${formatDuration(elapsedMs)}`;
-    if (!palette) return message;
-    const animation = working.phase === "waiting" ? "forward" : "reverse";
-    return renderWorkingText(message, animation, elapsedMs, palette);
-  };
-  const syncWorkingIndicator = (session: SessionState): void => {
-    const theme = session.ui.theme;
-    const themeName = theme?.name;
-    if (
-      session.working.indicatorConfigured &&
-      session.working.indicatorThemeName === themeName
-    ) return;
-    try {
-      session.working.setIndicator?.({
-        // A single empty frame stops Pi's independent Loader animation clock.
-        frames: [""],
-      });
-      session.working.indicatorOwned = session.working.setIndicator !== undefined;
-    } catch (error) {
-      if (!isStaleExtensionContextError(error)) {
-        handleExtensionError(error, "working indicator update");
-      }
-    } finally {
-      session.working.indicatorConfigured = true;
-      session.working.indicatorThemeName = themeName;
-    }
-  };
-  const publishWorking = (session: SessionState): void => {
-    if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    const frame = session.working.pendingFrame;
-    if (frame === undefined) return;
-    session.working.pendingFrame = undefined;
-    syncWorkingIndicator(session);
-    const message = session.working.indicatorOwned
-      ? `${renderTokyoWorkingFrame(session.ui.theme, frame)} ${workingMessage(session)}`
-      : workingMessage(session);
-    try {
-      if (session.working.lastMessage !== message) {
-        session.ui.setWorkingMessage(message);
-        session.working.lastMessage = message;
-        session.working.frame = frame;
-      }
-    }
-    catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "working message update"); }
-  };
-  const updateWorking = (session: SessionState, advance = false): void => {
-    if (!isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    const { working } = session;
-    // Advance from the last successful publication, even if several ticks coalesce.
-    working.pendingFrame = advance && working.lastMessage !== undefined
-      ? (working.frame + 1) % TOKYO_WORKING_GLYPHS.length
-      : working.pendingFrame ?? working.frame;
-    session.refreshScheduler?.requestRender();
-  };
-  const restoreWorkingUi = (session: SessionState): void => {
-    try { session.working.setIndicator?.(); }
-    catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "working indicator restore"); }
-    try { session.ui.setWorkingMessage(); }
-    catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "working message restore"); }
-  };
-  const startWorking = (session: SessionState): void => {
-    stopWorking(session);
-    session.working.lastMessage = undefined;
-    session.working.frame = 0;
-    updateWorking(session);
-    session.refreshScheduler?.flushNow();
-    session.working.stopAnimation = session.refreshScheduler?.repeat(WORKING_ANIMATION_INTERVAL_MS, () => {
-      if (!isCurrent(session)) { stopWorking(session); return; }
-      updateWorking(session, true);
-    });
-  };
-  const setWorkingPhase = (session: SessionState, phase: WorkingPhase, restart = false): boolean => {
-    if (!restart && session.working.phase === phase && session.working.phaseStartedAt !== undefined) return false;
-    session.working.phase = phase;
-    session.working.phaseStartedAt = Date.now();
-    return true;
-  };
-
   const resetBranch = (session: SessionState): void => {
     // Retire callbacks before releasing the watcher or an in-flight Git lookup.
     const old = session.branch;
@@ -618,12 +469,8 @@ export function registerTokyoNightExtension(
     kimiPollTimer.unref?.();
   };
 
-  const rainProfileFor = (session: SessionState) => {
-    const { working } = session;
-    const activity: RainActivity = !working.active ? "idle"
-      : working.activeTools.size > 0 ? "tools" : working.phase;
-    return resolveRainRuntimeProfile(configManager.get(), activity);
-  };
+  const rainProfileFor = (session: SessionState) =>
+    resolveRainRuntimeProfile(configManager.get(), session.working.activity);
 
   const applyRainProfile = (session: SessionState): void => {
     const config = configManager.get();
@@ -658,7 +505,7 @@ export function registerTokyoNightExtension(
     session.terminalRecovery = undefined;
     session.renderRecovery?.dispose();
     session.renderRecovery = undefined;
-    resetWorking(session);
+    session.working.reset();
     resetBranch(session);
     session.refreshScheduler?.dispose();
     if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
@@ -698,7 +545,7 @@ export function registerTokyoNightExtension(
     } catch (error) {
       if (!isStaleExtensionContextError(error)) handleExtensionError(error, "editor teardown");
     }
-    if (canClearUI()) restoreWorkingUi(session);
+    if (canClearUI()) session.working.restore();
     try {
       if (canClearUI()) session.ui.setWorkingVisible(true);
     } catch (error) {
@@ -745,10 +592,7 @@ export function registerTokyoNightExtension(
         if (!isCurrent(session)) return;
         session.statusRenderCache.invalidate();
         session.resources.rainPanel?.invalidate();
-        if (session.working.phaseStartedAt !== undefined) {
-          session.working.pendingFrame = session.working.frame;
-          publishWorking(session);
-        }
+        session.working.recover();
         requestHostRender(tui, force);
       },
       onError: (error) => {
@@ -776,20 +620,6 @@ export function registerTokyoNightExtension(
   };
 
   const createSessionResources = (session: SessionState): void => {
-    const workingLayout = new Text("", 1, 0);
-    let measuredWorkingMessage: string | undefined;
-    const measureWorkingRows = (width: number): number => {
-      const message = session.working.lastMessage === undefined
-        ? undefined
-        : session.working.indicatorOwned
-          ? session.working.lastMessage
-          : `⠋ ${session.working.lastMessage}`;
-      if (message !== measuredWorkingMessage) {
-        workingLayout.setText(message ?? "");
-        measuredWorkingMessage = message;
-      }
-      return Math.max(2, 1 + workingLayout.render(width).length);
-    };
     const borderlessDependencies: BorderlessEditorDependencies = {
       config: configManager,
       getPalette: () =>
@@ -856,7 +686,7 @@ export function registerTokyoNightExtension(
         keybindings,
         {
           ...borderlessDependencies,
-          getWorkingRows: () => session.working.active ? measureWorkingRows(tui.terminal.columns) : 0,
+          getWorkingRows: () => session.working.active ? session.working.measureRows(tui.terminal.columns) : 0,
           renderFullscreenStatus: (width) =>
             session.resources.renderFullscreenStatus?.(width) ?? [],
         },
@@ -899,7 +729,7 @@ export function registerTokyoNightExtension(
           const editorRows = surface.measureRows(width);
           const statusRows = isFullscreenTui(tui)
             ? 0 : renderStatusLines(width, session.ui.theme).length;
-          const workingRows = measureWorkingRows(width);
+          const workingRows = session.working.measureRows(width);
           // One above-widget separator and one history row, plus the loader
           // (including wrapped tool names), must stay below the animated rows.
           return Math.max(0, Math.floor(terminalRows) - editorRows - statusRows - workingRows - 2);
@@ -959,30 +789,18 @@ export function registerTokyoNightExtension(
   pi.on("agent_start", async (_event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    session.working.active = true;
-    setWorkingPhase(session, "waiting", true);
-    session.working.activeTools.clear();
-    applyRainProfile(session);
-    session.ui.setWorkingVisible(true);
-    startWorking(session);
+    session.working.start();
   });
   pi.on("turn_start", async (_event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session)) return;
     session.live.startTurn();
-    if (!session.working.active) return;
-    setWorkingPhase(session, "waiting", true);
-    applyRainProfile(session);
-    updateWorking(session);
-    session.refreshScheduler?.flushNow();
+    session.working.startTurn();
   });
   pi.on("agent_end", async (_event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    session.working.active = false;
-    session.working.activeTools.clear();
-    applyRainProfile(session);
-    stopWorking(session);
+    session.working.end();
     session.live.finalize();
     try { requestRainRender(session); }
     catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "agent end rain render"); }
@@ -991,9 +809,9 @@ export function registerTokyoNightExtension(
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI || !ctx.isIdle()) return;
     session.live.finalize();
-    resetWorking(session);
+    session.working.reset();
     applyRainProfile(session);
-    restoreWorkingUi(session);
+    session.working.restore();
   });
   pi.on("message_start", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
@@ -1005,12 +823,7 @@ export function registerTokyoNightExtension(
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
     const assistantEvent = event.assistantMessageEvent;
     if ("partial" in assistantEvent) session.live.update(assistantEvent.partial.usage);
-    const type = assistantEvent.type;
-    const phase: WorkingPhase | undefined = type.includes("thinking") || type.includes("toolcall") ? "thinking" : type.includes("text") ? "streaming" : undefined;
-    if (session.working.active && phase && setWorkingPhase(session, phase)) {
-      applyRainProfile(session);
-      updateWorking(session);
-    }
+    session.working.messageUpdate(assistantEvent.type);
     session.refreshScheduler?.hostWillRender();
   });
   pi.on("message_end", async (event, ctx) => {
@@ -1026,23 +839,13 @@ export function registerTokyoNightExtension(
   });
   pi.on("tool_execution_start", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
-    if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI || !session.working.active) return;
-    if (session.working.activeTools.has(event.toolCallId)) return;
-    if (session.working.activeTools.size === 0) setWorkingPhase(session, "waiting");
-    session.working.activeTools.set(event.toolCallId, { name: event.toolName, startedAt: Date.now() });
-    applyRainProfile(session);
-    updateWorking(session);
-    session.refreshScheduler?.flushNow();
+    if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
+    session.working.startTool(event.toolCallId, event.toolName);
   });
   pi.on("tool_execution_end", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
-    if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI || !session.working.active) return;
-    if (!session.working.activeTools.delete(event.toolCallId)) return;
-    if (session.working.activeTools.size === 0) {
-      applyRainProfile(session);
-    }
-    updateWorking(session);
-    session.refreshScheduler?.flushNow();
+    if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
+    session.working.endTool(event.toolCallId);
   });
   pi.on("after_provider_response", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
@@ -1119,20 +922,12 @@ export function registerTokyoNightExtension(
       renderRecovery: undefined,
       terminalRecovery: undefined,
       quotaRefreshTimeout: undefined,
-      working: {
-        active: false,
-        phase: "waiting",
-        phaseStartedAt: undefined,
-        activeTools: new Map(),
-        stopAnimation: undefined,
-        indicatorConfigured: false,
-        indicatorOwned: false,
-        indicatorThemeName: undefined,
-        lastMessage: undefined,
-        frame: 0,
-        pendingFrame: undefined,
-        setIndicator: resolveWorkingIndicatorSetter(sessionUI),
-      },
+      working: new WorkingIndicator({
+        ui: sessionUI,
+        isCurrent: () => isCurrent(session) && session.mode === "tui" && session.hasUI,
+        getScheduler: () => session.refreshScheduler,
+        applyRainProfile: () => applyRainProfile(session),
+      }),
       kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
       usageHistoryCache: new UsageHistoryCache(),
@@ -1155,7 +950,7 @@ export function registerTokyoNightExtension(
       session.refreshScheduler = new RefreshScheduler((requestRender) => {
         if (!isCurrent(session)) return;
         try {
-          publishWorking(session);
+          session.working.publish();
           if (!requestRender) return;
           if (session.resources.statusTui) requestHostRender(session.resources.statusTui);
           else session.resources.rainPanel?.requestRender();
@@ -1164,7 +959,7 @@ export function registerTokyoNightExtension(
           const stale = isStaleExtensionContextError(error);
           if (!stale) handleExtensionError(error, "scheduled UI render");
           if (stale || ++renderFailures >= 3) {
-            stopWorking(session);
+            session.working.stop();
             session.resources.rainManager?.stop();
             session.refreshScheduler?.dispose();
           }
