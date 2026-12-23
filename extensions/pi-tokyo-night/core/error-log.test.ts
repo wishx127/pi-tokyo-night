@@ -513,6 +513,79 @@ describe("Tokyo Night error log", () => {
     }
   });
 
+  it("shares the retry deadline across reloads and starts a new cooldown after a failed retry", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-log-retry-"));
+    const logFilePath = path.join(tempRoot, "retry.log");
+    const sink = createTokyoNightErrorSink({ logFilePath });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const busy = Object.assign(new Error("busy"), { code: "EBUSY" });
+    const append = vi.spyOn(fs.promises, "appendFile")
+      .mockRejectedValueOnce(busy)
+      .mockRejectedValueOnce(busy);
+    try {
+      sink("failed", "original");
+      await flushErrorLogWrites();
+      vi.resetModules();
+      const replacement = await import("./error-log");
+      const reloaded = replacement.createTokyoNightErrorSink({ logFilePath });
+
+      clock.mockReturnValue(start + 59_999);
+      reloaded("skipped", "reload");
+      await replacement.flushErrorLogWrites();
+      expect(append).toHaveBeenCalledTimes(1);
+
+      clock.mockReturnValue(start + 60_000);
+      reloaded("retry-failed", "reload");
+      await flushErrorLogWrites();
+      expect(append).toHaveBeenCalledTimes(2);
+
+      clock.mockReturnValue(start + 119_999);
+      sink("skipped-again", "original");
+      await flushErrorLogWrites();
+      expect(append).toHaveBeenCalledTimes(2);
+
+      clock.mockReturnValue(start + 120_000);
+      sink("recovered-first", "original");
+      reloaded("recovered-second", "reload");
+      await replacement.flushErrorLogWrites();
+      const content = await readFile(logFilePath, "utf8");
+      expect(content).not.toMatch(/failed|skipped/);
+      expect(content.match(/recovered-\w+/g)).toEqual(["recovered-first", "recovered-second"]);
+    } finally {
+      await flushErrorLogWrites();
+      append.mockRestore();
+      clock.mockRestore();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prepares a deleted log directory again on the first new entry after cooldown", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-log-dir-retry-"));
+    const directory = path.join(tempRoot, "logs");
+    const logFilePath = path.join(directory, "retry.log");
+    const sink = createTokyoNightErrorSink({ logFilePath });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      sink("initial", "test");
+      await flushErrorLogWrites();
+      await rm(directory, { recursive: true });
+      sink("missing", "test");
+      await flushErrorLogWrites();
+      clock.mockReturnValue(start + 60_000);
+      await flushErrorLogWrites();
+      expect(fs.existsSync(directory)).toBe(false);
+      sink("recovered", "test");
+      await flushErrorLogWrites();
+      expect(await readFile(logFilePath, "utf8")).toContain("test: recovered");
+    } finally {
+      await flushErrorLogWrites();
+      clock.mockRestore();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("bounds notices across many log files while reporting every discarded entry", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-many-log-files-"));
     const append = vi.spyOn(fs.promises, "appendFile");
@@ -965,6 +1038,33 @@ describe("Tokyo Night session logging", () => {
       expect(external.split("outside-" + method + "!")).toHaveLength(2);
       expect(external).toContain("] " + method.toUpperCase() + " ");
     }
+  });
+
+  it("recovers the external Console independently and flushes its retry on shutdown", async () => {
+    const original = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fixture = makeIntegrationFixture("tui");
+    const logPath = path.join(agentDir, "console.log");
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const { flushConsoleLogWrites } = await import("./error-log");
+    await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
+    try {
+      vi.spyOn(fs.promises, "appendFile").mockRejectedValueOnce(new Error("disk unavailable"));
+      console.log("external-failure");
+      await flushConsoleLogWrites();
+      console.log("external-skipped");
+      handleExtensionError("local-error", "render");
+      await flushErrorLogWrites();
+      expect(await readFile(getTokyoNightLogPath(agentDir), "utf8")).toContain("local-error");
+      clock.mockReturnValue(start + 60_000);
+      console.log("external-recovery");
+    } finally {
+      await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+    }
+    expect(original).not.toHaveBeenCalled();
+    const content = await readFile(logPath, "utf8");
+    expect(content).toContain("external-recovery");
+    expect(content).not.toMatch(/external-failure|external-skipped|local-error/);
   });
 
   it("preserves custom redaction for global, nested, pre-bound and imported Console output", async () => {
