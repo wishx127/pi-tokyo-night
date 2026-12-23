@@ -38,12 +38,7 @@ import {
   type NeonStudioThemeChoice,
   type NeonStudioThemeResult,
 } from "./ui/neon-studio-controller";
-import {
-  buildStatusLines,
-  getAssistantProgress,
-  invalidateSessionStats,
-  type LiveSessionUsage,
-} from "./ui/status-bar";
+import { buildStatusLines } from "./ui/status-bar";
 import { StatusRenderCache } from "./ui/status-render-cache";
 import { RefreshScheduler } from "./ui/refresh-scheduler";
 import { RenderRecoveryCoordinator } from "./ui/render-recovery";
@@ -67,6 +62,7 @@ import {
   resolveKimiApiKey,
   type KimiUsageStore,
 } from "./usage";
+import { LiveUsageTracker } from "./usage/live-usage";
 
 export type TokyoNightMode = "tui" | "rpc" | "json" | "print";
 
@@ -123,24 +119,12 @@ type SessionState = {
   kimiUsageStore: KimiUsageStore;
   statusRenderCache: StatusRenderCache;
   usageHistoryCache: UsageHistoryCache;
-  usageRetryTimer?: ReturnType<typeof setTimeout>;
-  liveUsage: LiveSessionUsage | undefined;
-  pendingAssistant: { previousCount: number; message?: { responseId?: string; timestamp: number } } | undefined;
-  liveUsageFinalizing: boolean;
-  liveUsageRevision: number;
-  liveUsageReconcileTimeout: ReturnType<typeof setTimeout> | undefined;
-  liveUsageReconcileAttempts: number;
-  outputTpsStartedAt: number | undefined;
-  outputTpsTokens: number | undefined;
-  outputTps: number | undefined;
-  outputTpsLast: number | undefined;
+  live: LiveUsageTracker;
   context: ExtensionContext;
   requestStatusRender: (() => void) | undefined;
 };
 
 const WORKING_ANIMATION_INTERVAL_MS = 100;
-const MIN_OUTPUT_TPS_INTERVAL_MS = 100;
-const MAX_OUTPUT_TPS = 10_000;
 const TOKYO_WORKING_GLYPHS = Object.freeze([
   "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
 ] as const);
@@ -151,10 +135,6 @@ function renderTokyoWorkingFrame(theme: Theme | undefined, frame: number): strin
   return palette?.fg("workingText", glyph) ?? glyph;
 }
 
-const LIVE_USAGE_RECONCILE_BASE_DELAY_MS = 50;
-const LIVE_USAGE_RECONCILE_MAX_DELAY_MS = 800;
-const LIVE_USAGE_RECONCILE_MAX_ATTEMPTS = 20;
-const USAGE_READ_RETRY_DELAYS_MS = [250, 1000, 3000] as const;
 const AUTOMATIC_THEME_QUERY_TIMEOUT_MS = 100;
 const KIMI_POLL_INTERVAL_MS = 60_000;
 const KIMI_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const;
@@ -170,48 +150,6 @@ export interface PiThemeSettingResult {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function finiteNonNegative(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : undefined;
-}
-
-function normalizeLiveUsage(value: unknown): LiveSessionUsage | undefined {
-  if (!isRecord(value)) return undefined;
-  const cost = isRecord(value.cost) ? finiteNonNegative(value.cost.total) : undefined;
-  const input = finiteNonNegative(value.input);
-  const output = finiteNonNegative(value.output);
-  const cacheRead = finiteNonNegative(value.cacheRead);
-  const cacheWrite = finiteNonNegative(value.cacheWrite);
-  if (
-    input === undefined &&
-    output === undefined &&
-    cacheRead === undefined &&
-    cacheWrite === undefined &&
-    cost === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    input: input ?? 0,
-    output: output ?? 0,
-    cacheRead: cacheRead ?? 0,
-    cacheWrite: cacheWrite ?? 0,
-    cost: cost ?? 0,
-  };
-}
-
-function sameLiveUsage(
-  left: LiveSessionUsage | undefined,
-  right: LiveSessionUsage | undefined,
-): boolean {
-  return left?.input === right?.input &&
-    left?.output === right?.output &&
-    left?.cacheRead === right?.cacheRead &&
-    left?.cacheWrite === right?.cacheWrite &&
-    left?.cost === right?.cost;
 }
 
 export function readPiThemeSetting(agentDir = getAgentDir()): string | undefined {
@@ -394,129 +332,6 @@ export function registerTokyoNightExtension(
 
   const requestStatusRenderFor = (session: SessionState): void => {
     if (isCurrent(session)) session.requestStatusRender?.();
-  };
-
-  const resetOutputTps = (session: SessionState): void => {
-    session.outputTpsStartedAt = undefined;
-    session.outputTpsTokens = undefined;
-    if (session.outputTps === undefined) return;
-    session.outputTps = undefined;
-    if (configManager.get().statusModules.tokens) requestStatusRenderFor(session);
-  };
-
-  const updateOutputTps = (session: SessionState, value: unknown, final = false, durationMs?: unknown): void => {
-    // Final usage replaces provisional samples, even when its timing is unusable.
-    if (final && session.outputTps !== undefined) {
-      session.outputTps = undefined;
-      if (configManager.get().statusModules.tokens) requestStatusRenderFor(session);
-    }
-    const output = isRecord(value) ? finiteNonNegative(value.output) : undefined;
-    const startedAt = session.outputTpsStartedAt;
-    if (output === undefined || output === 0) return;
-    if (!final && output === session.outputTpsTokens) return;
-    const elapsedMs = (final ? finiteNonNegative(durationMs) : undefined) ??
-      (startedAt === undefined ? undefined : performance.now() - startedAt);
-    if (elapsedMs === undefined || !Number.isFinite(elapsedMs) || elapsedMs < MIN_OUTPUT_TPS_INTERVAL_MS) return;
-    const next = output * 1000 / elapsedMs;
-    if (!Number.isFinite(next) || Math.round(next) >= MAX_OUTPUT_TPS) return;
-    session.outputTpsTokens = output;
-    if (next === session.outputTps) return;
-    session.outputTps = next;
-    if (configManager.get().statusModules.tokens) requestStatusRenderFor(session);
-  };
-
-  // Later message_end hooks can correct tokens and cost downwards. Match the
-  // saved reply, not its estimates. Older hosts may omit the response ID.
-  const replyPersisted = (session: SessionState): boolean => {
-    const pending = session.pendingAssistant;
-    if (!session.liveUsageFinalizing || !pending) return false;
-    const saved = getAssistantProgress(session.context);
-    if (saved.count <= pending.previousCount) return false;
-    const message = pending.message;
-    if (message?.responseId && saved.responseId) return saved.responseId === message.responseId;
-    return message?.timestamp === undefined || saved.timestamp === undefined || saved.timestamp === message.timestamp;
-  };
-
-  const clearLiveUsageReconcile = (session: SessionState): void => {
-    if (session.liveUsageReconcileTimeout !== undefined) {
-      clearTimeout(session.liveUsageReconcileTimeout);
-    }
-    session.liveUsageReconcileTimeout = undefined;
-    session.liveUsageReconcileAttempts = 0;
-  };
-
-  const updateLiveUsage = (session: SessionState, value: unknown): void => {
-    const modules = configManager.get().statusModules;
-    // SAFETY: getContextUsage is an optional newer-host capability absent from current ExtensionContext typings.
-    const getContextUsage = (
-      session.context as unknown as { getContextUsage?: () => unknown }
-    ).getContextUsage;
-    const needsLiveUsage = modules.tokens || modules.cost ||
-      (modules.context && typeof getContextUsage !== "function");
-    if (!needsLiveUsage) return;
-
-    const next = normalizeLiveUsage(value);
-    if (!next) return;
-    clearLiveUsageReconcile(session);
-    if (!session.liveUsage) {
-      session.pendingAssistant = { previousCount: getAssistantProgress(session.context).count };
-    }
-    session.liveUsageFinalizing = false;
-    if (sameLiveUsage(session.liveUsage, next)) return;
-    session.liveUsage = next;
-    session.liveUsageRevision += 1;
-    requestStatusRenderFor(session);
-  };
-
-  const reconcileLiveUsage = (session: SessionState): boolean => {
-    if (!session.liveUsageFinalizing || !session.liveUsage) return false;
-
-    // Pi may persist the finalized message without changing the current leaf.
-    // Only lifecycle events and bounded retries may re-scan; never animation renders.
-    invalidateSessionStats(session.context);
-    if (!replyPersisted(session)) return false;
-
-    clearLiveUsageReconcile(session);
-    session.liveUsage = undefined;
-    session.pendingAssistant = undefined;
-    session.liveUsageFinalizing = false;
-    session.liveUsageRevision += 1;
-    requestStatusRenderFor(session);
-    return true;
-  };
-
-  const scheduleLiveUsageReconcile = (session: SessionState): void => {
-    if (
-      session.liveUsageReconcileTimeout !== undefined ||
-      session.liveUsageReconcileAttempts >= LIVE_USAGE_RECONCILE_MAX_ATTEMPTS
-    ) return;
-
-    const delay = Math.min(
-      LIVE_USAGE_RECONCILE_BASE_DELAY_MS *
-        2 ** Math.floor(session.liveUsageReconcileAttempts / 4),
-      LIVE_USAGE_RECONCILE_MAX_DELAY_MS,
-    );
-    session.liveUsageReconcileTimeout = setTimeout(() => {
-      session.liveUsageReconcileTimeout = undefined;
-      if (!isCurrent(session) || !session.liveUsageFinalizing) {
-        session.liveUsageReconcileAttempts = 0;
-        return;
-      }
-      session.liveUsageReconcileAttempts += 1;
-      if (!reconcileLiveUsage(session)) {
-        scheduleLiveUsageReconcile(session);
-      }
-    }, delay);
-    session.liveUsageReconcileTimeout.unref?.();
-  };
-
-  const finalizeLiveUsage = (session: SessionState): void => {
-    invalidateSessionStats(session.context);
-    if (!session.liveUsage) return;
-    session.liveUsageFinalizing = true;
-    if (!reconcileLiveUsage(session)) {
-      scheduleLiveUsageReconcile(session);
-    }
   };
 
   const requestRainRender = (session: SessionState): void => {
@@ -846,10 +661,9 @@ export function registerTokyoNightExtension(
     resetWorking(session);
     resetBranch(session);
     session.refreshScheduler?.dispose();
-    if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
     if (session.quotaRefreshTimeout !== undefined) clearTimeout(session.quotaRefreshTimeout);
     session.quotaRefreshTimeout = undefined;
-    clearLiveUsageReconcile(session);
+    session.live.dispose();
   };
 
   const teardownSessionUI = (session: SessionState, clearUI: boolean): void => {
@@ -981,8 +795,6 @@ export function registerTokyoNightExtension(
       getPalette: () =>
         session.ui.theme ? createTokyoNightPalette(session.ui.theme) : undefined,
     };
-    let retryLeaf: string | null | undefined;
-    let retryCount = 0;
     const renderStatusLines = (width: number, theme: Theme): string[] => {
       if (!isCurrent(session)) return [];
       const outputWidth = safeTerminalWidth(width);
@@ -1011,7 +823,7 @@ export function registerTokyoNightExtension(
         leafId,
         codexUsage,
         kimiUsage,
-        liveUsageRevision: session.liveUsageRevision,
+        liveUsageRevision: session.live.revision,
       }, () => {
         if (config.statusModules.git) void updateBranch(session);
         const lines = buildStatusLines(
@@ -1023,25 +835,9 @@ export function registerTokyoNightExtension(
           configManager,
           codexUsageStore,
           session.kimiUsageStore,
-          replyPersisted(session) ? undefined : session.liveUsage,
-          session.outputTps ?? session.outputTpsLast,
-          (incomplete) => {
-            // A static panel may not get another frame after a failed read.
-            if (!incomplete || retryLeaf !== leafId) {
-              if (session.usageRetryTimer !== undefined) clearTimeout(session.usageRetryTimer);
-              session.usageRetryTimer = undefined;
-              retryLeaf = leafId;
-              retryCount = 0;
-            }
-            const delay = USAGE_READ_RETRY_DELAYS_MS[retryCount];
-            if (!incomplete || delay === undefined || session.usageRetryTimer !== undefined) return;
-            session.usageRetryTimer = setTimeout(() => {
-              session.usageRetryTimer = undefined;
-              retryCount++;
-              requestStatusRenderFor(session);
-            }, delay);
-            session.usageRetryTimer.unref?.();
-          },
+          session.live.usage,
+          session.live.outputTps,
+          (incomplete) => session.live.usageRead(leafId, incomplete),
         );
         return buildStatusWidgetLines(
           outputWidth,
@@ -1173,9 +969,7 @@ export function registerTokyoNightExtension(
   pi.on("turn_start", async (_event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session)) return;
-    resetOutputTps(session);
-    session.outputTpsStartedAt = performance.now();
-    finalizeLiveUsage(session);
+    session.live.startTurn();
     if (!session.working.active) return;
     setWorkingPhase(session, "waiting", true);
     applyRainProfile(session);
@@ -1189,14 +983,14 @@ export function registerTokyoNightExtension(
     session.working.activeTools.clear();
     applyRainProfile(session);
     stopWorking(session);
-    finalizeLiveUsage(session);
+    session.live.finalize();
     try { requestRainRender(session); }
     catch (error) { if (!isStaleExtensionContextError(error)) handleExtensionError(error, "agent end rain render"); }
   });
   pi.on("agent_settled", async (_event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI || !ctx.isIdle()) return;
-    finalizeLiveUsage(session);
+    session.live.finalize();
     resetWorking(session);
     applyRainProfile(session);
     restoreWorkingUi(session);
@@ -1204,16 +998,13 @@ export function registerTokyoNightExtension(
   pi.on("message_start", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI || event.message.role !== "assistant") return;
-    session.outputTpsStartedAt ??= performance.now();
+    session.live.messageStart();
   });
   pi.on("message_update", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
     const assistantEvent = event.assistantMessageEvent;
-    if ("partial" in assistantEvent) {
-      updateLiveUsage(session, assistantEvent.partial.usage);
-      updateOutputTps(session, assistantEvent.partial.usage);
-    }
+    if ("partial" in assistantEvent) session.live.update(assistantEvent.partial.usage);
     const type = assistantEvent.type;
     const phase: WorkingPhase | undefined = type.includes("thinking") || type.includes("toolcall") ? "thinking" : type.includes("text") ? "streaming" : undefined;
     if (session.working.active && phase && setWorkingPhase(session, phase)) {
@@ -1225,32 +1016,13 @@ export function registerTokyoNightExtension(
   pi.on("message_end", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    if (event.message.role === "assistant") {
-      updateLiveUsage(session, event.message.usage);
-      if (event.message.usage?.output > 0) {
-        updateOutputTps(session, event.message.usage, true,
-          "durationMs" in event.message ? event.message.durationMs : undefined);
-      }
-      if (session.outputTps !== undefined) session.outputTpsLast = session.outputTps;
-      resetOutputTps(session);
-      if (session.pendingAssistant) {
-        // Pi applies later extensions' corrections to this object in place.
-        session.pendingAssistant.message = event.message;
-        session.liveUsageFinalizing = true;
-        scheduleLiveUsageReconcile(session);
-        requestStatusRenderFor(session);
-      }
-    }
+    if (event.message.role === "assistant") session.live.messageEnd(event.message);
     session.refreshScheduler?.hostWillRender(false);
   });
   pi.on("turn_end", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session) || session.mode !== "tui" || !session.hasUI) return;
-    // message_end can see an intermediate copy when multiple hooks replace a reply.
-    if (session.pendingAssistant && event.message?.role === "assistant") {
-      session.pendingAssistant.message = event.message;
-    }
-    finalizeLiveUsage(session);
+    session.live.finalize(event.message?.role === "assistant" ? event.message : undefined);
   });
   pi.on("tool_execution_start", async (event, ctx) => {
     const session = sessionsByIdentity.get(identityOf(ctx));
@@ -1284,8 +1056,7 @@ export function registerTokyoNightExtension(
     const session = sessionsByIdentity.get(identityOf(ctx));
     if (!session || !isCurrent(session)) return;
     session.context = ctx;
-    session.outputTpsLast = undefined;
-    resetOutputTps(session);
+    session.live.modelChanged();
     activeModel = event.model;
     codexUsageStore.clearSnapshot();
     scheduleQuotaRefresh(session);
@@ -1328,6 +1099,12 @@ export function registerTokyoNightExtension(
     if (startGeneration !== generation) return;
     startingSession = undefined;
 
+    const usageOptions = {
+      getContext: () => session.context,
+      getConfig: () => configManager.get(),
+      isCurrent: () => isCurrent(session),
+      requestRender: () => requestStatusRenderFor(session),
+    };
     const session: SessionState = {
       generation: startGeneration,
       ui: sessionUI,
@@ -1359,16 +1136,7 @@ export function registerTokyoNightExtension(
       kimiUsageStore: createKimiUsageStore(),
       statusRenderCache: new StatusRenderCache(),
       usageHistoryCache: new UsageHistoryCache(),
-      liveUsage: undefined,
-      pendingAssistant: undefined,
-      liveUsageFinalizing: false,
-      liveUsageRevision: 0,
-      liveUsageReconcileTimeout: undefined,
-      liveUsageReconcileAttempts: 0,
-      outputTpsStartedAt: undefined,
-      outputTpsTokens: undefined,
-      outputTps: undefined,
-      outputTpsLast: undefined,
+      live: new LiveUsageTracker(usageOptions),
       context: ctx,
       requestStatusRender: undefined,
     };
