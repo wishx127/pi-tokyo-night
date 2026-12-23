@@ -49,6 +49,10 @@ export interface UsageDashboardSummary {
 
 export interface ReadUsageHistoryOptions {
   sessionsDirectory?: string;
+  sessionManager?: {
+    usesDefaultSessionDir?(): boolean;
+    getSessionDir(): string;
+  };
   now?: Date;
   signal?: AbortSignal;
   /** Defaults to an extension-owned metadata cache; null disables disk caching. */
@@ -59,6 +63,8 @@ export interface ReadUsageHistoryOptions {
 type CachedUsageRecord = UsageRecord & { key?: string; replyIdentity?: string };
 
 type SessionUsage = {
+  /** Only Pi's custom directory requires a session header. Undefined means unchecked. */
+  hasSessionHeader?: boolean;
   sessionId?: string;
   parentSession?: string;
   records: CachedUsageRecord[];
@@ -209,11 +215,13 @@ function parseTimestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function parseSessionEntry(line: string, awaitingHeader: boolean): Record<string, unknown> | undefined {
+function parseSessionEntry(line: string, awaitingHeader: boolean, checkHeader: boolean): Record<string, unknown> | undefined | null {
   // Avoid parsing large results that did not report usage, even on the first line.
-  if (!line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) return undefined;
+  if (!checkHeader && !line.includes('"usage"') && !(awaitingHeader && line.includes('"session"'))) return undefined;
   try {
     const entry: unknown = JSON.parse(line);
+    // Like Pi's All list, skip malformed lines but stop at the first non-session entry.
+    if (checkHeader && entry && (!isRecord(entry) || entry.type !== "session")) return null;
     return isRecord(entry) ? entry : undefined;
   } catch {
     return undefined;
@@ -280,7 +288,7 @@ async function collectSessionFiles(
   directory: string,
   files: string[],
   signal?: AbortSignal,
-  required = false,
+  scope: "recursive" | "flat" | "nested" = "nested",
 ): Promise<void> {
   if (signal?.aborted) return;
   try {
@@ -291,24 +299,26 @@ async function collectSessionFiles(
     for (const entry of entries) {
       if (signal?.aborted) return;
       const entryPath = join(directory, entry.name);
-      if (entry.isDirectory()) {
+      if (entry.isDirectory() && scope !== "flat") {
         await collectSessionFiles(entryPath, files, signal);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         files.push(entryPath);
       }
     }
   } catch (error) {
-    if (required && !(isRecord(error) && error.code === "ENOENT")) throw error;
+    if (scope !== "nested" && !(isRecord(error) && error.code === "ENOENT")) throw error;
     // Skip unreadable nested directories and continue with the rest of history.
   }
 }
 
 async function readSessionFile(
   filePath: string,
+  requireHeader: boolean,
   signal?: AbortSignal,
 ): Promise<SessionUsage | undefined> {
   if (signal?.aborted) return undefined;
   const session: SessionUsage = { records: [] };
+  if (requireHeader) session.hasSessionHeader = false;
 
   let stream: ReturnType<typeof createReadStream> | undefined;
   const abortStream = (): void => {
@@ -329,6 +339,7 @@ async function readSessionFile(
       const prefixLength = line.length;
       line += chunk;
       if (
+        !(requireHeader && awaitingHeader) &&
         prefixLength < LARGE_ENTRY_PREFIX_CHARS && line.length >= LARGE_ENTRY_PREFIX_CHARS &&
         shouldDiscardLargeLine(line)
       ) {
@@ -336,10 +347,13 @@ async function readSessionFile(
         discardLine = true;
       }
     };
-    const finishLine = (): void => {
+    const finishLine = (): boolean => {
       if (!discardLine) {
-        const entry = parseSessionEntry(line, awaitingHeader);
+        const checkHeader = requireHeader && awaitingHeader;
+        const entry = parseSessionEntry(line, awaitingHeader, checkHeader);
+        if (entry === null) return false;
         if (entry) {
+          if (checkHeader) session.hasSessionHeader = true;
           if (awaitingHeader && entry.type === "session" && typeof entry.id === "string") {
             session.sessionId = entry.id;
             if (typeof entry.parentSession === "string") session.parentSession = entry.parentSession;
@@ -353,6 +367,7 @@ async function readSessionFile(
       }
       line = "";
       discardLine = false;
+      return true;
     };
 
     for await (const chunk of stream) {
@@ -369,7 +384,7 @@ async function readSessionFile(
           break;
         }
         appendChunk(text.slice(offset, newline));
-        finishLine();
+        if (!finishLine()) return session;
         offset = newline + 1;
       }
     }
@@ -433,6 +448,7 @@ async function loadUsageHistoryCache(cachePath: string): Promise<Map<string, Cac
     cache.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      hasSessionHeader: typeof entry.hasSessionHeader === "boolean" ? entry.hasSessionHeader : undefined,
       sessionId: entry.sessionId,
       parentSession: entry.parentSession,
       records: entry.records,
@@ -612,6 +628,7 @@ const SESSION_SCAN_CONCURRENCY = 4;
 async function scanSessionFile(
   filePath: string,
   cached: CachedFileState | undefined,
+  requireHeader: boolean,
   signal?: AbortSignal,
 ): Promise<SessionUsage | CachedFileState | undefined> {
   let before: { size: number; mtimeMs: number };
@@ -620,11 +637,12 @@ async function scanSessionFile(
   } catch {
     return undefined;
   }
-  if (cached && cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
+  if (cached && (cached.hasSessionHeader !== undefined) === requireHeader &&
+      cached.size === before.size && cached.mtimeMs === before.mtimeMs) {
     return cached;
   }
 
-  const parsed = await readSessionFile(filePath, signal);
+  const parsed = await readSessionFile(filePath, requireHeader, signal);
   if (!parsed || signal?.aborted) return undefined;
   try {
     const after = cacheFingerprint(await stat(filePath));
@@ -695,22 +713,28 @@ export class UsageHistoryCache {
   }
 }
 
-/** Read reported usage from every local Pi session. */
+/** Read reported usage in Pi's All sessions scope, or an explicit directory tree. */
 export async function readUsageHistory(
   options: ReadUsageHistoryOptions = {},
 ): Promise<UsageHistory | null> {
   if (options.signal?.aborted) return null;
   const now = options.now ?? new Date();
-  const sessionsDirectory = options.sessionsDirectory ?? join(getAgentDir(), "sessions");
+  // Pi stores default sessions by project, but lists a custom directory non-recursively.
+  const manager = options.sessionManager;
+  const customDirectory = options.sessionsDirectory === undefined && manager?.usesDefaultSessionDir?.() === false
+    ? manager.getSessionDir() || undefined
+    : undefined;
+  const directory = options.sessionsDirectory ?? customDirectory;
+  const sessionsDirectory = directory ?? join(getAgentDir(), "sessions");
   const cachePath = options.cachePath === undefined
-    ? options.sessionsDirectory === undefined
+    ? directory === undefined
       ? getUsageHistoryCachePath()
       : null
     : options.cachePath;
   const request = options.sessionCache?.begin(sessionsDirectory, cachePath, options.signal);
   const signal = request?.signal ?? options.signal;
   const files: string[] = [];
-  await collectSessionFiles(sessionsDirectory, files, signal, true);
+  await collectSessionFiles(sessionsDirectory, files, signal, customDirectory ? "flat" : "recursive");
   if (signal?.aborted) return null;
 
   const snapshot = request?.previous;
@@ -726,7 +750,7 @@ export async function readUsageHistory(
     while (next < files.length && !signal?.aborted) {
       const index = next++;
       const filePath = files[index]!;
-      results[index] = await scanSessionFile(filePath, previous.get(filePath), signal);
+      results[index] = await scanSessionFile(filePath, previous.get(filePath), !!customDirectory, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(files.length, SESSION_SCAN_CONCURRENCY) }, scan));
@@ -746,7 +770,7 @@ export async function readUsageHistory(
   for (const [index, filePath] of files.entries()) {
     const result = results[index];
     if (!result) continue;
-    sessions.set(sessionPath(resolve(filePath)), result);
+    if (result.hasSessionHeader !== false) sessions.set(sessionPath(resolve(filePath)), result);
     if ("mtimeMs" in result) current.set(filePath, result);
   }
 

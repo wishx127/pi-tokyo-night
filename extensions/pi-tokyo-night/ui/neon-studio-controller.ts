@@ -196,7 +196,9 @@ export class NeonStudioController {
   private async persistAndClose(): Promise<NeonStudioCloseResult> {
     let configSaved = false;
     try {
-      configSaved = await this.config.write(this.dependencies.errorSink);
+      configSaved = this.config.hasChanges
+        ? await this.config.write(this.dependencies.errorSink)
+        : !this.config.blockedFile;
     } catch {
       configSaved = false;
     }

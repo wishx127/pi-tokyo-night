@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
+  getUsageHistoryCachePath,
   readUsageHistory,
   summarizeUsageHistory,
   UsageHistoryCache,
@@ -786,6 +787,83 @@ describe("summarizeUsageHistory", () => {
     return JSON.stringify({ type: "session", version: 3, id, parentSession }) + "\n" +
       JSON.stringify(entry) + "\n";
   }
+
+  it("keeps default history across projects when Pi has no custom session directory", async () => {
+    const agent = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    try {
+      const project = join(agent, "sessions", "a");
+      for (const name of ["a", "b"]) {
+        const directory = join(agent, "sessions", name);
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, "main.jsonl"), session(name));
+      }
+      for (const sessionManager of [
+        { usesDefaultSessionDir: () => true, getSessionDir: () => project },
+        { getSessionDir: () => project },
+        // Older Pi versions return false and an empty path for in-memory sessions.
+        { usesDefaultSessionDir: () => false, getSessionDir: () => "" },
+      ]) {
+        const history = await readUsageHistory({ sessionManager });
+        expect(history?.records).toHaveLength(2);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(agent, { recursive: true, force: true });
+    }
+  });
+
+  it("scans only direct files in Pi's custom session directory without replacing the default cache", async () => {
+    const agent = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const custom = join(agent, "custom");
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => custom };
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    try {
+      await mkdir(join(agent, "sessions", "a"), { recursive: true });
+      await writeFile(join(agent, "sessions", "a", "main.jsonl"), session("default"));
+      await mkdir(join(custom, "nested"), { recursive: true });
+      await writeFile(join(custom, "main.jsonl"), session("custom", undefined, {
+        type: "usage", timestamp: 1, usage: { input: 123 },
+      }));
+      await writeFile(join(custom, "nested", "other.jsonl"), session("nested"));
+
+      await readUsageHistory({ sessionCache });
+      const history = await readUsageHistory({ sessionManager, sessionCache });
+      expect(history?.records.map((record) => record.tokens)).toEqual([123]);
+      expect((await readUsageHistory({ sessionManager, sessionCache }))?.records).toBe(history?.records);
+      const explicit = await readUsageHistory({ sessionManager, sessionCache, sessionsDirectory: custom });
+      expect(explicit?.records).toHaveLength(2);
+      await sessionCache.dispose();
+      const saved = JSON.parse(await readFile(getUsageHistoryCachePath(agent), "utf8"));
+      expect(Object.keys(saved.files)).toEqual([join(agent, "sessions", "a", "main.jsonl")]);
+    } finally {
+      await sessionCache.dispose();
+      vi.unstubAllEnvs();
+      await rm(agent, { recursive: true, force: true });
+    }
+  });
+
+  it("requires the first valid entry to be a session only for Pi's custom directory", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => directory };
+    try {
+      await writeFile(join(directory, "usage.jsonl"), JSON.stringify(assistant));
+      await writeFile(join(directory, "late.jsonl"), '{}\n' + session("late"));
+      await writeFile(join(directory, "valid.jsonl"), '\n{bad\n{"type":"session"}\n' + JSON.stringify(assistant));
+      const explicit = { sessionCache, sessionsDirectory: directory };
+      const custom = { sessionCache, sessionManager };
+      expect((await readUsageHistory(explicit))?.records).toHaveLength(3);
+      const history = await readUsageHistory(custom);
+      expect(history?.records).toHaveLength(1);
+      expect((await readUsageHistory(custom))?.records).toBe(history?.records);
+      expect((await readUsageHistory(explicit))?.records).toHaveLength(3);
+    } finally {
+      await sessionCache.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it("counts the same Pi usage sources as the status bar once across forks and imports", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));

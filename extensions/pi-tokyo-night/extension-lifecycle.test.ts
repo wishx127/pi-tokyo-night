@@ -265,6 +265,42 @@ describe("temporary settings", () => {
     fs.rmSync(agentDir, { recursive: true, force: true });
   });
 
+  it("preserves changes from another window when viewing Usage and saving a separate setting", async () => {
+    const first = makeFixture("tui", "first");
+    const second = makeFixture("tui", "second");
+    await first.emit("session_start", {}, first.ctx);
+    await second.emit("session_start", {}, second.ctx);
+    try {
+      await first.command.handler("off", first.ctx);
+      const saved = fs.readFileSync(configPath, "utf8");
+      const usage = second.command.handler("", second.ctx);
+      await vi.waitFor(() => expect(second.customComponent).toBeDefined());
+      const component = second.customComponent;
+      component.handleInput("\t");
+      component.handleInput("\t");
+      component.handleInput("\x1b");
+      await usage;
+      expect(fs.readFileSync(configPath, "utf8")).toBe(saved);
+
+      const edit = second.command.handler("", second.ctx);
+      await vi.waitFor(() => expect(second.customComponent).not.toBe(component));
+      second.customComponent.handleInput("\t");
+      second.customComponent.handleInput("\r");
+      second.customComponent.handleInput("\x1b");
+      await edit;
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({
+        panel: false, statusModules: { model: false },
+      });
+      await second.command.handler("on", second.ctx);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({
+        panel: true, statusModules: { model: false },
+      });
+    } finally {
+      await second.emit("session_shutdown", {}, second.ctx);
+      await first.emit("session_shutdown", {}, first.ctx);
+    }
+  });
+
   it("warns once and applies panel commands temporarily until a successful reload", async () => {
     fs.writeFileSync(configPath, '{"rainRows":9,');
     const fixture = makeFixture();
@@ -862,6 +898,37 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
+  it("uses Pi's custom session directory for Studio without mixing in the default history", async () => {
+    const agent = fs.mkdtempSync(path.join(os.tmpdir(), "tokyo-usage-dir-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const fixture = makeFixture();
+    const custom = path.join(agent, "custom");
+    fixture.ctx.sessionManager.usesDefaultSessionDir = () => false;
+    fixture.ctx.sessionManager.getSessionDir = () => custom;
+    try {
+      for (const [dir, model] of [[custom, "selected"], [path.join(agent, "sessions"), "unrelated"]]) {
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, "session.jsonl"), [
+          JSON.stringify({ type: "session", id: model, cwd: dir, timestamp: new Date().toISOString() }),
+          JSON.stringify({ type: "usage", provider: "example", model, timestamp: Date.now(), usage: { input: 100, output: 10 } }),
+        ].join("\n"));
+      }
+      await fixture.emit("session_start", {}, fixture.ctx);
+      const studio = fixture.command.handler("", fixture.ctx);
+      await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+      fixture.customComponent.handleInput("\t");
+      fixture.customComponent.handleInput("\t");
+      const lines = () => fixture.customComponent.render(100).join("\n");
+      await vi.waitFor(() => expect(lines()).toContain("example/selected"));
+      expect(lines()).not.toContain("unrelated");
+      fixture.customComponent.handleInput("\x1b");
+      await studio;
+    } finally {
+      await fixture.emit("session_shutdown", {}, fixture.ctx);
+      fs.rmSync(agent, { recursive: true, force: true });
+    }
+  });
+
   it("keeps Usage records across Studio openings only until the Pi session ends", async () => {
     const agent = fs.mkdtempSync(path.join(os.tmpdir(), "tokyo-studio-"));
     vi.stubEnv("PI_CODING_AGENT_DIR", agent);
@@ -908,6 +975,8 @@ describe("public layout and lifecycle contract", () => {
 
     const studio = fixture.command.handler("", fixture.ctx);
     await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+    fixture.customComponent.handleInput("\x1b[B");
+    fixture.customComponent.handleInput("\r");
     for (let index = 0; index < 2; index++) {
       fixture.customComponent.handleInput("\t");
     }
@@ -2598,6 +2667,8 @@ describe("public layout and lifecycle contract", () => {
     const studio = fixture.command.handler("", fixture.ctx);
     await Promise.resolve();
     expect(fixture.customComponent).toBeDefined();
+    fixture.customComponent.handleInput("\x1b[B");
+    fixture.customComponent.handleInput("\r");
 
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
 
@@ -2644,6 +2715,8 @@ describe("public layout and lifecycle contract", () => {
     await fixture.emit("session_start", { reason: "start" }, fixture.ctx);
     const studio = fixture.command.handler("", fixture.ctx);
     await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+    fixture.customComponent.handleInput("\x1b[B");
+    fixture.customComponent.handleInput("\r");
     const rename = fs.promises.rename.bind(fs.promises);
     let release = () => {};
     const blocked = new Promise<void>((resolve) => { release = resolve; });
@@ -3298,7 +3371,6 @@ describe("public layout and lifecycle contract", () => {
     await vi.waitFor(() => {
       expect(fixture.queryTerminalColorScheme).toHaveBeenCalledOnce();
       expect(fixture.ui.setTheme.mock.calls.map(([value]: [unknown]) => value)).toEqual([
-        tokyoDarkTheme,
         tokyoLightTheme,
         tokyoDarkTheme,
       ]);
@@ -3311,12 +3383,13 @@ describe("public layout and lifecycle contract", () => {
 
     fixture.customComponent.handleInput("\x1b");
     await studio;
-    expect(fixture.ui.setTheme).toHaveBeenCalledTimes(3);
+    expect(fixture.ui.setTheme).toHaveBeenCalledTimes(2);
     expect(fixture.writePiThemeSetting).not.toHaveBeenCalled();
-    expect(fixture.ui.notify).not.toHaveBeenCalledWith(
+    expect(fixture.ui.notify).toHaveBeenCalledWith(
       expect.stringContaining("Restart Pi"),
       "info",
     );
+    expect(fixture.ui.notify).toHaveBeenCalledOnce();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
@@ -3340,7 +3413,24 @@ describe("public layout and lifecycle contract", () => {
     expect(fixture.ui.setTheme).not.toHaveBeenCalled();
     fixture.customComponent.handleInput("\x1b");
     await studio;
+    expect(fixture.ui.notify).not.toHaveBeenCalled();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
+  });
+
+  it("keeps native sync when previewing the already active color and returning to Automatic", async () => {
+    const fixture = makeFixture();
+    fixture.ui.theme = tokyoDarkTheme;
+    await fixture.emit("session_start", {}, fixture.ctx);
+    const studio = fixture.command.handler("", fixture.ctx);
+    await vi.waitFor(() => expect(fixture.customComponent).toBeDefined());
+    fixture.customComponent.handleInput("\r");
+    fixture.customComponent.handleInput("\x1b[D");
+    fixture.customComponent.handleInput("\x1b");
+    await studio;
+    expect(fixture.ui.setTheme).not.toHaveBeenCalled();
+    expect(fixture.writePiThemeSetting).not.toHaveBeenCalled();
+    expect(fixture.ui.notify).not.toHaveBeenCalled();
+    await fixture.emit("session_shutdown", {}, fixture.ctx);
   });
 
   it("refreshes an initially Automatic theme from the current terminal scheme", async () => {
@@ -3364,6 +3454,7 @@ describe("public layout and lifecycle contract", () => {
 
     fixture.customComponent.handleInput("\x1b");
     await studio;
+    expect(fixture.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Restart Pi"), "info");
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
@@ -3421,6 +3512,7 @@ describe("public layout and lifecycle contract", () => {
 
     expect(fixture.writePiThemeSetting).not.toHaveBeenCalled();
     expect(fixture.ui.setTheme).toHaveBeenLastCalledWith(tokyoDarkTheme);
+    expect(fixture.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Restart Pi"), "info");
     resolveSecondScheme("light");
     await Promise.resolve();
     await Promise.resolve();
@@ -3771,13 +3863,14 @@ describe("public layout and lifecycle contract", () => {
 
   it("previews the selected Theme across the UI before persisting it on close", async () => {
     const fixture = makeFixture();
+    fixture.queryTerminalColorScheme.mockResolvedValue("light");
     await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
 
     const studio = fixture.command.handler("", fixture.ctx);
     await vi.waitFor(() => {
       expect(fixture.customComponent).toBeDefined();
       expect(fixture.queryTerminalColorScheme).toHaveBeenCalledOnce();
-      expect(fixture.ui.setTheme).toHaveBeenLastCalledWith(tokyoDarkTheme);
+      expect(fixture.ui.setTheme).toHaveBeenLastCalledWith(tokyoLightTheme);
     });
     fixture.ui.setTheme.mockClear();
     fixture.customComponent.handleInput("\r");
@@ -3798,10 +3891,11 @@ describe("public layout and lifecycle contract", () => {
     );
     expect(fixture.ui.setTheme).toHaveBeenCalledTimes(2);
     expect(fixture.ui.setTheme).toHaveBeenLastCalledWith("tokyo-night-dark");
+    expect(fixture.ui.notify).not.toHaveBeenCalled();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
-  it("opens Neon Studio without an overlay and saves it with Escape", async () => {
+  it("closes an unchanged Studio without an overlay or a config write", async () => {
     const fixture = makeFixture();
     await fixture.emit("session_start", { reason: "startup" }, fixture.ctx);
 
@@ -3813,7 +3907,7 @@ describe("public layout and lifecycle contract", () => {
     fixture.customComponent.handleInput("\x1b");
     await studio;
 
-    expect(vi.mocked(TokyoConfigManager.prototype.write)).toHaveBeenCalledOnce();
+    expect(vi.mocked(TokyoConfigManager.prototype.write)).not.toHaveBeenCalled();
     await fixture.emit("session_shutdown", { reason: "quit" }, fixture.ctx);
   });
 
