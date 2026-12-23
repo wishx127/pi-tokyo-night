@@ -201,6 +201,8 @@ function isLogCoolingDown(state: LogWriterState, filePath: string): boolean {
   if (Date.now() < (state.retryAfter?.get(filePath) ?? 0)) return true;
   state.disabledFiles.delete(filePath);
   state.retryAfter?.delete(filePath);
+  // A writer from before /reload may still have the deleted directory cached.
+  state.preparedDirectories.delete(path.dirname(filePath));
   return false;
 }
 

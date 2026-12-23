@@ -560,6 +560,28 @@ describe("Tokyo Night error log", () => {
     }
   });
 
+  it("rechecks the directory when a pre-cooldown writer disabled a file before /reload", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-log-upgrade-"));
+    const directory = path.join(tempRoot, "logs");
+    const logFilePath = path.join(directory, "retry.log");
+    try {
+      createTokyoNightErrorSink({ logFilePath })("initial", "test");
+      await flushErrorLogWrites();
+      await rm(directory, { recursive: true });
+      // The previous writer kept the prepared directory and only marked the file disabled.
+      const writer = Reflect.get(globalThis, Symbol.for("pi-tokyo-night.console-log-writer"));
+      writer.disabledFiles.add(logFilePath);
+      vi.resetModules();
+      const reloaded = await import("./error-log");
+      reloaded.createTokyoNightErrorSink({ logFilePath })("recovered", "test");
+      await reloaded.flushErrorLogWrites();
+      expect(await readFile(logFilePath, "utf8")).toContain("test: recovered");
+    } finally {
+      await flushErrorLogWrites();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("prepares a deleted log directory again on the first new entry after cooldown", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-tokyo-night-log-dir-retry-"));
     const directory = path.join(tempRoot, "logs");
