@@ -25,8 +25,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
       - name: Install FFmpeg
         run: |
           sudo apt-get update
@@ -95,5 +96,3 @@ jobs:
           test "$image_content_type" = "image/png"
       - run: npm pack --dry-run
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
