@@ -49,6 +49,7 @@ function makeEditor(
   tui: { requestRender: (...args: any[]) => void; mode?: "regular" | "fullscreen" } = { requestRender: vi.fn() },
   renderFullscreenStatus?: (width: number) => string[],
   paddingX = 0,
+  getWorkingRows?: () => number,
 ) {
   const config = { get: vi.fn(() => configShape(panel, editorFrame)) };
   const editor = new BorderlessEditor(
@@ -59,6 +60,7 @@ function makeEditor(
       config: config as any,
       getPalette: () => palette,
       renderFullscreenStatus,
+      getWorkingRows,
     },
     { paddingX },
   );
@@ -177,6 +179,51 @@ describe("BorderlessEditor scroll hints", () => {
 });
 
 describe("BorderlessEditor short terminals", () => {
+  it.each(["regular", "fullscreen"] as const)("reuses a stable folded paste height in %s mode", (mode) => {
+    const tui = { requestRender: vi.fn(), mode, terminal: { rows: 12 } };
+    let workingRows = 0;
+    const { editor, config } = makeEditor(true, true, tui, () => ["status", "bottom"], 0, () => workingRows);
+    config.get.mockReturnValue(config.get());
+    editor.setText("draft ".repeat(60));
+    editor.handleInput("\x1b[200~" + "y".repeat(1001) + "\x1b[201~");
+    expect(editor.getText()).toContain("[paste #");
+    const height = editor.render(120).length;
+    const native = vi.spyOn(EditorProto, "render");
+    try {
+      for (let tick = 0; tick < 25; tick++) expect(editor.measureRows(120)).toBe(height);
+      expect(native).not.toHaveBeenCalled();
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+      workingRows = 4;
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+      tui.terminal.rows = 35;
+      expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    } finally {
+      native.mockRestore();
+    }
+  });
+
+  it("remeasures when deletion and undo change a paste marker without changing its label", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 35 } };
+    const { editor, config } = makeEditor(true, true, tui);
+    config.get.mockReturnValue(config.get());
+    const prefix = "x".repeat(14);
+    const suffix = "z".repeat(20);
+    editor.setText(suffix);
+    editor.handleInput("\x01"); // Home
+    editor.insertTextAtCursor(prefix);
+    editor.handleInput("\x1b[200~" + "y".repeat(1001) + "\x1b[201~");
+    const draft = editor.getText();
+    editor.render(40);
+    editor.handleInput("\x7f");
+    editor.insertTextAtCursor(draft.slice(prefix.length, -suffix.length));
+    expect(editor.getText()).toBe(draft);
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+    editor.handleInput("\x1f"); // Undo the insertion and deletion before the next frame.
+    editor.handleInput("\x1f");
+    expect(editor.getText()).toBe(draft);
+    expect(editor.measureRows(40)).toBe(editor.render(40).length);
+  });
+
   it("rechecks wrapping after a live paste marker becomes ordinary text", () => {
     const tui = { requestRender: vi.fn(), terminal: { rows: 35 } };
     const { editor, config } = makeEditor(true, true, tui);
@@ -206,6 +253,51 @@ describe("BorderlessEditor short terminals", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  it.each([1, 5])("reserves fullscreen working rows before status with %i input lines", (count) => {
+    const tui = { requestRender: vi.fn(), mode: "fullscreen" as const, terminal: { rows: count + 7 } };
+    const status = buildStatusWidgetLines(80, ["model", "usage"], true, palette);
+    let workingRows = 0;
+    const { editor, config } = makeEditor(true, true, tui, () => status, 0, () => workingRows);
+    config.get.mockReturnValue(config.get());
+    editor.focused = true;
+    editor.setText(Array.from({ length: count }, (_, i) => "Row" + (i + 1)).join("\n"));
+    expect(editor.render(80).slice(count)).toEqual(status);
+
+    // The same draft shares the screen with a loader, then a wrapped tool name.
+    for (const [working, expected] of [[2, 2], [3, 1], [0, 3]]) {
+      workingRows = working;
+      expect(editor.measureRows(80)).toBe(count + expected);
+      const lines = editor.render(80);
+      expect(lines.length + working + 3).toBeLessThanOrEqual(tui.terminal.rows);
+      expect(lines[count - 1]).toContain(CURSOR_MARKER);
+      expect(lines[count]).toContain("model");
+      expect(lines.join("").includes("usage")).toBe(working === 0);
+    }
+  });
+
+  it("keeps the cursor in a short working viewport and restores the entire draft", () => {
+    const tui = { requestRender: vi.fn(), mode: "fullscreen" as "fullscreen" | "regular", terminal: { rows: 8 } };
+    const { editor } = makeEditor(true, true, tui, () => ["model", "usage"], 0, () => 2);
+    editor.focused = true;
+    const draft = "One\nTwo\nThree\nFour\nFive";
+    editor.setText(draft);
+    const lines = editor.render(80);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain("↑");
+    expect(lines[2]).toContain(CURSOR_MARKER);
+    for (let i = 0; i < 4; i++) editor.handleInput("\x1b[A");
+    const first = editor.render(80);
+    expect(first[0]).toContain(CURSOR_MARKER);
+    expect(first[2]).toContain("↓");
+    tui.mode = "regular";
+    expect(editor.render(80)).toHaveLength(5);
+    expect(editor.fitStatusLines(["model", "usage"])).toHaveLength(2);
+    tui.mode = "fullscreen";
+    tui.terminal.rows = 20;
+    expect(editor.render(80)).toHaveLength(7);
+    expect(editor.getText()).toBe(draft);
   });
 
   function makeCompletingEditor(

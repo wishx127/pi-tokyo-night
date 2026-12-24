@@ -186,6 +186,7 @@ function isMissingFileError(error: unknown): boolean {
 }
 
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
+const CONFIG_LOCK_STALE_MS = 30_000;
 
 function isRetryableRenameError(error: unknown): boolean {
   if (!isRecord(error)) return false;
@@ -194,6 +195,52 @@ function isRetryableRenameError(error: unknown): boolean {
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function removeAbandonedLock(lockPath: string): Promise<void> {
+  const lock = await fs.promises.stat(lockPath);
+  if (Date.now() - lock.mtimeMs <= CONFIG_LOCK_STALE_MS) return;
+  const owners = await fs.promises.readdir(lockPath);
+  if (owners.length > 1) return;
+  if (owners.length === 1) {
+    const pid = /^([1-9]\d*)\.[a-z0-9]+$/.exec(owners[0])?.[1];
+    if (!pid) return;
+    try {
+      // A suspended process can outlive the timeout. Signal 0 only tests existence.
+      process.kill(Number(pid), 0);
+      return;
+    } catch (error) {
+      if (!isRecord(error) || error.code !== "ESRCH") return;
+    }
+    await fs.promises.rmdir(path.join(lockPath, owners[0]));
+  }
+  await fs.promises.rmdir(lockPath);
+}
+
+// Atomic rename prevents partial files. Serialize the read/merge/rename cycle
+// as well, so two Pi processes cannot both merge against the same old file.
+async function acquireConfigLock(lockPath: string): Promise<string> {
+  const token = `${process.pid}.${Math.random().toString(36).slice(2)}`;
+  const owner = path.join(lockPath, token);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.promises.mkdir(lockPath);
+      await fs.promises.mkdir(owner);
+      // The process could have slept between creating the directory and claiming it.
+      const owners = await fs.promises.readdir(lockPath);
+      if (owners.length === 1 && owners[0] === token) return owner;
+      await fs.promises.rmdir(owner);
+      throw new Error("Tokyo Night settings lock changed while acquiring it");
+    } catch (error) {
+      if (!isRecord(error) || error.code !== "EEXIST" || attempt >= 7) throw error;
+    }
+    try {
+      await removeAbandonedLock(lockPath);
+    } catch (error) {
+      if (!isMissingFileError(error) && !(isRecord(error) && error.code === "ENOTEMPTY")) throw error;
+    }
+    await wait(10 * 2 ** attempt);
+  }
 }
 
 function parseSettings(content: string, file: string): Record<string, unknown> {
@@ -275,6 +322,19 @@ function buildConfig(saved: Record<string, unknown>): Readonly<TokyoConfig> {
   return freezeConfig(nextConfig);
 }
 
+const STATUS_MODULE_KEYS = Object.keys(DEFAULT_STATUS_MODULES) as (keyof StatusModulesConfig)[];
+
+function configChanges(
+  previous: Readonly<TokyoConfig>,
+  snapshot: Readonly<TokyoConfig>,
+  explicitKey?: "panel",
+) {
+  return {
+    settings: SETTINGS.filter(({ id }) => id === explicitKey || snapshot[id] !== previous[id]),
+    modules: STATUS_MODULE_KEYS.filter((key) => snapshot.statusModules[key] !== previous.statusModules[key]),
+  };
+}
+
 /**
  * Manages Tokyo Night user configuration in an extension-owned file.
  */
@@ -287,6 +347,11 @@ export class TokyoConfigManager {
   /** Changes stay in memory until a reload can safely read the file again. */
   get blockedFile() {
     return this.unreadableFile;
+  }
+
+  get hasChanges(): boolean {
+    const { settings, modules } = configChanges(this.lastSaved, this.config);
+    return settings.length > 0 || modules.length > 0;
   }
 
   /** Get the immutable config snapshot. Callers may read properties directly. */
@@ -364,14 +429,28 @@ export class TokyoConfigManager {
     }
   }
 
-  /** Persist current config to the extension-owned config file. */
-  write(errorSink: ExtensionErrorSink = handleExtensionError): Promise<boolean> {
-    return this.writeWithErrorContext("writeTokyoConfig", errorSink);
+  /** Check session-only protection without reloading settings or creating a config file. */
+  async validateForThemeSave(errorSink: ExtensionErrorSink = handleExtensionError): Promise<boolean> {
+    await this.writeTail;
+    if (this.unreadableFile) return false;
+    try {
+      await this.readDestination();
+      return true;
+    } catch (error) {
+      errorSink(error, "readTokyoConfig");
+      return false;
+    }
+  }
+
+  /** An explicit /tokyo-night on|off applies even if the local value already matches. */
+  write(errorSink: ExtensionErrorSink = handleExtensionError, explicitKey?: "panel"): Promise<boolean> {
+    return this.writeWithErrorContext("writeTokyoConfig", errorSink, explicitKey);
   }
 
   private writeWithErrorContext(
     errorContext: string,
     errorSink: ExtensionErrorSink,
+    explicitKey?: "panel",
   ): Promise<boolean> {
     const snapshot = this.config;
     let configPath: string;
@@ -382,7 +461,7 @@ export class TokyoConfigManager {
       return Promise.resolve(false);
     }
     const save = this.writeTail.then(() =>
-      this.persistSnapshot(snapshot, configPath, errorContext, errorSink),
+      this.persistSnapshot(snapshot, configPath, errorContext, errorSink, explicitKey),
     );
     this.writeTail = save.then(() => {}, () => {});
     return save;
@@ -393,26 +472,62 @@ export class TokyoConfigManager {
     configPath: string,
     errorContext: string,
     errorSink: ExtensionErrorSink,
+    explicitKey?: "panel",
   ): Promise<boolean> {
     if (this.unreadableFile) return false;
+    const lockPath = `${configPath}.lock`;
+    let owner: string | undefined;
     let temporaryPath: string | undefined;
     try {
-      const content = JSON.stringify(snapshot, null, 2);
       await fs.promises.mkdir(path.dirname(configPath), { recursive: true });
+      owner = await acquireConfigLock(lockPath);
 
       temporaryPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random()
         .toString(36)
         .slice(2)}.tmp`;
-      await fs.promises.writeFile(
-        temporaryPath,
-        content,
-        "utf-8",
-      );
-      await this.renameConfigFile(temporaryPath, configPath);
+      const { settings, modules } = configChanges(this.lastSaved, snapshot, explicitKey);
+      for (let attempt = 0; ; attempt++) {
+        const current = await this.readDestination(configPath);
+        if (current && errorContext === "migrateLegacyTokyoConfig") {
+          // Another window completed migration before this one acquired the lock.
+          this.config = buildConfig(current.settings);
+          return true;
+        }
+        if (current) {
+          for (const { id } of settings) current.settings[id] = snapshot[id];
+          if (modules.length > 0) {
+            const status = isRecord(current.settings.statusModules) ? current.settings.statusModules : {};
+            for (const key of modules) status[key] = snapshot.statusModules[key];
+            current.settings.statusModules = status;
+          }
+        }
+        await fs.promises.writeFile(temporaryPath, JSON.stringify(current?.settings ?? snapshot, null, 2), "utf-8");
+
+        // A text editor does not participate in our lock. Recheck before replacing.
+        if ((await this.readDestination(configPath))?.content !== current?.content) {
+          if (attempt >= 4) throw new Error(`${TOKYO_CONFIG_FILE} changed repeatedly during save`);
+          continue;
+        }
+        try {
+          await fs.promises.rename(temporaryPath, configPath);
+          break;
+        } catch (error) {
+          const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+          if (process.platform !== "win32" || delay === undefined || !isRetryableRenameError(error)) {
+            throw error;
+          }
+          await wait(delay);
+        }
+      }
       temporaryPath = undefined;
+      // Keep the local baseline in sync with local edits only. External settings
+      // take effect on reload and must not look like edits on the next save.
       this.lastSaved = snapshot;
       return true;
     } catch (err) {
+      errorSink(err, errorContext);
+      return false;
+    } finally {
       if (temporaryPath) {
         try {
           await fs.promises.unlink(temporaryPath);
@@ -420,32 +535,21 @@ export class TokyoConfigManager {
           // Best-effort cleanup must not mask the persistence error.
         }
       }
-      errorSink(err, errorContext);
-      return false;
+      if (owner) {
+        // Only release the directory if it still contains our own claim.
+        await fs.promises.rmdir(owner).then(() => fs.promises.rmdir(lockPath)).catch(() => {});
+      }
     }
   }
 
-  private async renameConfigFile(source: string, destination: string): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      // The user may be editing the file while Pi is running, even between retries.
-      try {
-        parseSettings(await fs.promises.readFile(destination, "utf8"), TOKYO_CONFIG_FILE);
-      } catch (error) {
-        if (!isMissingFileError(error)) {
-          this.unreadableFile = TOKYO_CONFIG_FILE;
-          throw error;
-        }
-      }
-      try {
-        await fs.promises.rename(source, destination);
-        return;
-      } catch (error) {
-        const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
-        if (process.platform !== "win32" || delay === undefined || !isRetryableRenameError(error)) {
-          throw error;
-        }
-        await wait(delay);
-      }
+  private async readDestination(configPath?: string) {
+    try {
+      const content = await fs.promises.readFile(configPath ?? getTokyoConfigPath(), "utf8");
+      return { content, settings: parseSettings(content, TOKYO_CONFIG_FILE) };
+    } catch (error) {
+      if (isMissingFileError(error)) return undefined;
+      this.unreadableFile = TOKYO_CONFIG_FILE;
+      throw error;
     }
   }
 

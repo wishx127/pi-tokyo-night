@@ -16,6 +16,7 @@ const TOKYO_NIGHT_LOG_BATCH_BYTES = 64 * 1024;
 const TOKYO_NIGHT_LOG_MAX_PENDING_BYTES = TOKYO_NIGHT_LOG_MAX_BYTES;
 const TOKYO_NIGHT_LOG_MAX_ENTRIES = 2_048;
 const TOKYO_NIGHT_LOG_MAX_PATHS = 128;
+const TOKYO_NIGHT_LOG_RETRY_MS = 60_000;
 const GLOBAL_WRITER_KEY = Symbol.for("pi-tokyo-night.console-log-writer");
 const CONSOLE_WRITER_KEY = Symbol.for("pi-tokyo-night.external-console-writer");
 
@@ -59,6 +60,8 @@ interface LogWriterState {
   draining: boolean;
   preparedDirectories: Set<string>;
   disabledFiles: Set<string>;
+  // A writer retained across /reload may predate retry deadlines.
+  retryAfter?: Map<string, number>;
   flushWaiters: Set<LogFlushWaiter>;
 }
 
@@ -178,10 +181,13 @@ async function appendBoundedLogLine(filePath: string, line: string): Promise<voi
   await replaceLogFile(filePath, `${retained}${trimMarker}${boundedLine}`);
 }
 
-function rememberRecentPath(paths: Set<string>, value: string): void {
+function rememberRecentPath(paths: Set<string>, value: string): string | undefined {
   paths.delete(value);
   paths.add(value);
-  if (paths.size > TOKYO_NIGHT_LOG_MAX_PATHS) paths.delete(paths.values().next().value!);
+  if (paths.size <= TOKYO_NIGHT_LOG_MAX_PATHS) return;
+  const evicted = paths.values().next().value!;
+  paths.delete(evicted);
+  return evicted;
 }
 
 function hasRecentPath(paths: Set<string>, value: string): boolean {
@@ -190,8 +196,18 @@ function hasRecentPath(paths: Set<string>, value: string): boolean {
   return true;
 }
 
+function isLogCoolingDown(state: LogWriterState, filePath: string): boolean {
+  if (!hasRecentPath(state.disabledFiles, filePath)) return false;
+  if (Date.now() < (state.retryAfter?.get(filePath) ?? 0)) return true;
+  state.disabledFiles.delete(filePath);
+  state.retryAfter?.delete(filePath);
+  // A writer from before /reload may still have the deleted directory cached.
+  state.preparedDirectories.delete(path.dirname(filePath));
+  return false;
+}
+
 function appendLogLine(filePath: string, line: string, state = getLogWriterState()): void {
-  if (hasRecentPath(state.disabledFiles, filePath)) return;
+  if (isLogCoolingDown(state, filePath)) return;
   const sequence = ++state.lastSequence;
   const boundedLine = limitLogEntry(line, TOKYO_NIGHT_LOG_MAX_PENDING_BYTES);
   const bytes = Buffer.byteLength(boundedLine, "utf8");
@@ -331,7 +347,7 @@ async function drainLogWrites(state: LogWriterState): Promise<void> {
     const filePath = batch.dropped?.filePath ?? batch.entries[0]!.filePath;
     state.inFlight = batch;
     try {
-      if (hasRecentPath(state.disabledFiles, filePath)) {
+      if (isLogCoolingDown(state, filePath)) {
         discardPendingLogFile(state, filePath);
         continue;
       }
@@ -353,7 +369,11 @@ async function drainLogWrites(state: LogWriterState): Promise<void> {
       await appendBoundedLogLine(filePath, content);
     } catch {
       // Never fall back to console: that would reintroduce raw TUI output.
-      rememberRecentPath(state.disabledFiles, filePath);
+      state.preparedDirectories.delete(path.dirname(filePath));
+      const evicted = rememberRecentPath(state.disabledFiles, filePath);
+      const retryAfter = state.retryAfter ??= new Map();
+      if (evicted !== undefined) retryAfter.delete(evicted);
+      retryAfter.set(filePath, Date.now() + TOKYO_NIGHT_LOG_RETRY_MS);
       discardPendingLogFile(state, filePath);
     } finally {
       state.inFlight = undefined;

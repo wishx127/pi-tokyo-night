@@ -56,6 +56,7 @@ function makeStudio(options: {
 } = {}) {
   const config = new TokyoConfigManager();
   const write = vi.spyOn(config, "write").mockResolvedValue(true);
+  vi.spyOn(config, "validateForThemeSave").mockResolvedValue(true);
   const tui = {
     requestRender: vi.fn(),
     mode: options.mode,
@@ -197,9 +198,60 @@ describe("Neon Studio asynchronous persistence", () => {
     expect(fs.readFileSync(configPath, "utf8")).toBe("{invalid");
   });
 
+  it("keeps a theme-only change temporary when the configuration is protected", async () => {
+    const configPath = path.join(agentDirectory, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, "{invalid");
+    const { config, controller, errorSink, saveTheme } = makePersistingStudio();
+    await config.read(errorSink);
+    controller.changeSetting("appearance", 0);
+    await expect(controller.saveAndClose()).resolves.toBe(true);
+    expect(saveTheme).not.toHaveBeenCalled();
+    expect(fs.readFileSync(configPath, "utf8")).toBe("{invalid");
+  });
+
+  it("retries changes relative to the last successful config save after a theme failure", async () => {
+    const { controller, saveTheme } = makePersistingStudio();
+    saveTheme.mockReturnValueOnce({ success: false });
+    controller.changeSetting("appearance", 0);
+    controller.changeSetting("appearance", 1);
+    await expect(controller.saveAndClose()).resolves.toBe(false);
+    controller.changeSetting("appearance", 1);
+    await expect(controller.saveAndClose()).resolves.toBe(true);
+    expect(JSON.parse(fs.readFileSync(
+      path.join(agentDirectory, "extensions", "pi-tokyo-night.json"), "utf8",
+    )).panel).toBe(true);
+  });
+
+  it("retains already saved settings when a theme fails and later edits are discarded", async () => {
+    const { config, controller, studio, saveTheme, done, onConfigChange } = makePersistingStudio();
+    saveTheme.mockReturnValue({ success: false });
+    controller.changeSetting("appearance", 0);
+    controller.changeSetting("appearance", 1);
+    await expect(controller.saveAndClose()).resolves.toBe(false);
+    controller.changeSetting("appearance", 1);
+    controller.changeSetting("status", 0);
+    onConfigChange.mockClear();
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    expect(studio.render(32).join("\n")).toContain("Ctrl+C");
+    studio.handleInput("\x03");
+    expect(done).toHaveBeenCalledOnce();
+    await controller.forceClose();
+    expect(done).toHaveBeenCalledOnce();
+    expect(saveTheme).toHaveBeenCalledOnce();
+    expect(config.hasChanges).toBe(false);
+    expect(config.get()).toMatchObject({ panel: false, statusModules: { model: true } });
+    expect(onConfigChange).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fs.readFileSync(
+      path.join(agentDirectory, "extensions", "pi-tokyo-night.json"), "utf8",
+    ))).toMatchObject({ panel: false, statusModules: { model: true } });
+  });
+
   it("keeps Studio open after a failed save and lets the user retry", async () => {
     vi.spyOn(fs.promises, "rename").mockRejectedValueOnce(new Error("rename failed"));
     const { controller, done, notify, errorSink, studio, tui } = makePersistingStudio();
+    controller.changeSetting("appearance", 2);
     studio.handleInput("\x1b");
     await expect(controller.saveAndClose()).resolves.toBe(false);
     expect(done).not.toHaveBeenCalled();
@@ -257,6 +309,7 @@ describe("Neon Studio asynchronous persistence", () => {
       throw new Error("rename failed");
     });
     const { controller, done, studio, tui } = makePersistingStudio();
+    controller.changeSetting("appearance", 1);
     studio.handleInput("\x1b");
     const close = controller.saveAndClose();
     await started;
@@ -271,6 +324,79 @@ describe("Neon Studio asynchronous persistence", () => {
 });
 
 describe("NeonStudioComponent", () => {
+  it("keeps both recovery keys visible at the top of a short fullscreen Studio", async () => {
+    const { controller, studio, write } = makeStudio({ mode: "fullscreen" });
+    controller.changeSetting("appearance", 1);
+    write.mockResolvedValue(false);
+    await controller.saveAndClose();
+    for (const width of [24, 32, 80]) {
+      expect(studio.render(width).slice(0, 2).join("\n")).toMatch(/Esc retry.*Ctrl\+C/);
+    }
+    studio.handleInput("\t");
+    studio.handleInput("\t");
+    expect(studio.render(32).slice(0, 2).join("\n")).toMatch(/Esc retry.*Ctrl\+C/);
+  });
+
+  it("still dismisses Studio if a host callback fails during discard", async () => {
+    const { controller, studio, write, onConfigChange, restoreTheme, done } = makeStudio();
+    controller.changeSetting("status", 3);
+    write.mockResolvedValue(false);
+    await controller.saveAndClose();
+    restoreTheme.mockClear();
+    onConfigChange.mockImplementationOnce(() => { throw new Error("footer unavailable"); });
+    studio.handleInput("\x03");
+    expect(restoreTheme).toHaveBeenCalledOnce();
+    expect(done).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("allows discard to be retried if Pi cannot dismiss Studio on the first attempt", async () => {
+    const { controller, studio, write, done } = makeStudio();
+    controller.changeSetting("appearance", 1);
+    write.mockResolvedValue(false);
+    await controller.saveAndClose();
+    done.mockImplementationOnce(() => { throw new Error("close failed"); });
+    studio.handleInput("\x03");
+    studio.handleInput("\x03");
+    expect(done).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("never writes a discarded theme when Esc retries a failed dismissal", async () => {
+    const { controller, studio, saveTheme, done } = makeStudio();
+    controller.changeSetting("appearance", 0);
+    saveTheme.mockReturnValueOnce({ success: false });
+    await controller.saveAndClose();
+    done.mockImplementationOnce(() => { throw new Error("close failed"); });
+    studio.handleInput("\x03");
+    studio.handleInput("\x1b");
+    await controller.pendingClose;
+    expect(controller.themeChoice).toBe("automatic");
+    expect(done).toHaveBeenCalledTimes(2);
+    expect(saveTheme).toHaveBeenCalledOnce();
+  });
+
+  it("offers discard only after a failed save and never during a retry", async () => {
+    const { config, controller, done, write, studio } = makeStudio();
+    const initial = config.get();
+    controller.changeSetting("appearance", 1);
+    write.mockResolvedValue(false);
+    studio.handleInput("\x03");
+    expect(done).not.toHaveBeenCalled();
+    await expect(controller.saveAndClose()).resolves.toBe(false);
+    expect(studio.render(80).join("\n")).toMatch(/Esc retry.*Ctrl\+C discard/);
+    const retry = controller.saveAndClose();
+    studio.handleInput("\x03");
+    expect(done).not.toHaveBeenCalled();
+    await expect(retry).resolves.toBe(false);
+    studio.handleInput("\x03");
+    studio.handleInput("\x03");
+    await controller.forceClose();
+    expect(config.get()).toEqual(initial);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(done).toHaveBeenCalledOnce();
+  });
+
   it("force-closes after a failed save and reapplies changed runtime settings from the opening snapshot", async () => {
     const { config, controller, done, onConfigChange, write } = makeStudio();
     const openingConfig = config.get();
@@ -317,6 +443,7 @@ describe("NeonStudioComponent", () => {
 
   it("force-closes during shutdown without saving the theme when config persistence fails", async () => {
     const { controller, done, notify, restoreTheme, saveTheme, studio, write } = makeStudio();
+    controller.changeSetting("appearance", 1);
     studio.handleInput("\r");
     write.mockResolvedValue(false);
     saveTheme.mockImplementation(() => {
@@ -359,7 +486,8 @@ describe("NeonStudioComponent", () => {
   });
 
   it("stays open and restores the opening Theme when configuration persistence fails", async () => {
-    const { done, errorSink, notify, restoreTheme, studio, tui, write } = makeStudio();
+    const { controller, done, errorSink, notify, restoreTheme, studio, tui, write } = makeStudio();
+    controller.changeSetting("appearance", 1);
     studio.handleInput("\r");
     vi.mocked(tui.requestRender).mockClear();
     write.mockImplementationOnce(async (sink) => {
@@ -819,8 +947,8 @@ describe("NeonStudioComponent", () => {
     expect(config.get().kimiQuota).toBe(true);
   });
 
-  it("labels Escape as exit and closes Usage", async () => {
-    const { done, studio } = makeStudio({
+  it("labels Escape as exit and closes Usage without writing untouched settings", async () => {
+    const { done, studio, write } = makeStudio({
       loadUsageHistory: async () => new Promise(() => {}),
     });
 
@@ -832,6 +960,17 @@ describe("NeonStudioComponent", () => {
     studio.handleInput("\x1b");
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(done).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("skips writing settings after changes are reverted before a forced close", async () => {
+    const { controller, write } = makeStudio();
+    controller.changeSetting("appearance", 1);
+    controller.changeSetting("appearance", 1);
+    controller.changeSetting("status", 0);
+    controller.changeSetting("status", 0);
+    await controller.forceClose();
+    expect(write).not.toHaveBeenCalled();
   });
 
   it("renders readable Y-axis ticks and dashboard labels", async () => {
@@ -1369,7 +1508,7 @@ describe("NeonStudioComponent", () => {
     studio.handleInput("\x1b");
     await new Promise<void>((resolve) => setImmediate(resolve));
 
-    expect(write).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
     expect(saveTheme).toHaveBeenCalledWith("dark");
     expect(done).toHaveBeenCalledOnce();
   });

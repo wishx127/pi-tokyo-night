@@ -125,6 +125,10 @@ export class NeonStudioComponent implements Component {
   handleInput(data: string): void {
     if (this.disposed) return;
     this.invalidate();
+    if (matchesKey(data, "ctrl+c")) {
+      this.controller.discardAndClose();
+      return;
+    }
     if (matchesKey(data, "tab")) {
       const previousSection = SECTIONS[this.sectionIndex].id;
       this.sectionIndex = (this.sectionIndex + 1) % SECTIONS.length;
@@ -247,6 +251,18 @@ export class NeonStudioComponent implements Component {
     const content = activeSection.id === "usage"
       ? this.getDashboardLines(renderTheme, contentWidth, tabs)
       : this.getSettingsLines(renderTheme, activeSection.id, tabs, contentWidth);
+    if (this.controller.canDiscard) {
+      // Pi clips the bottom of a tall custom component in fullscreen mode.
+      const row = isFullscreenTui(this.tui) ? 0 : content.length - 1;
+      content[row] = renderTheme.fg("error", fitLabel(
+        contentWidth,
+        " Save failed  Esc retry  Ctrl+C discard unsaved changes",
+        " Esc retry  Ctrl+C discard",
+        " Esc retry Ctrl+C exit",
+        " Esc retry  ^C exit",
+        " ^C exit",
+      ));
+    }
 
     const lines = renderFrameSegment({
       width: outputWidth,

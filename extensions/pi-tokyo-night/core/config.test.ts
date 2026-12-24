@@ -236,6 +236,185 @@ describe("TokyoConfigManager validation", () => {
 });
 
 describe("TokyoConfigManager persistence", () => {
+  it("allows a theme save without creating a missing config or migrating legacy settings", async () => {
+    fs.writeFileSync(path.join(tempDir, "settings.json"), '{"pi-tokyo-night":{"panel":false}}');
+    const manager = new TokyoConfigManager();
+    expect(await manager.validateForThemeSave()).toBe(true);
+    expect(fs.readdirSync(tempDir)).toEqual(["settings.json"]);
+    expect(manager.get()).toEqual(DEFAULT_CONFIG);
+  });
+
+  it("checks a theme-only save without reloading external changes or moving the local baseline", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, '{"rainRows":9}');
+    const manager = new TokyoConfigManager();
+    await manager.read();
+    const local = manager.get();
+    fs.writeFileSync(configPath, '{"rainRows":3}');
+    expect(await manager.validateForThemeSave()).toBe(true);
+    expect(manager.get()).toBe(local);
+    expect(manager.hasChanges).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toBe('{"rainRows":3}');
+  });
+
+  it("blocks theme saves once the config becomes unreadable until a successful reload", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, '{"panel":false}');
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    await manager.read(sink);
+    const local = manager.get();
+    fs.writeFileSync(configPath, "{unfinished");
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+    expect(manager.get()).toBe(local);
+    expect(manager.hasChanges).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toBe("{unfinished");
+    fs.writeFileSync(configPath, "{}");
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(sink).toHaveBeenCalledOnce();
+    expect(sink).toHaveBeenCalledWith(expect.any(SyntaxError), "readTokyoConfig");
+    await manager.read(sink);
+    expect(await manager.validateForThemeSave(sink)).toBe(true);
+  });
+
+  it("keeps theme changes temporary when Pi cannot resolve the config path", async () => {
+    const manager = new TokyoConfigManager();
+    const sink = vi.fn();
+    const failure = new Error("Agent directory unavailable");
+    getAgentDir.mockImplementationOnce(() => { throw failure; });
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
+    expect(manager.blockedFile).toBe("pi-tokyo-night.json");
+    expect(sink).toHaveBeenCalledWith(failure, "readTokyoConfig");
+  });
+
+  it("merges simultaneous changes from two windows, including individual status modules", async () => {
+    const first = new TokyoConfigManager();
+    const second = new TokyoConfigManager();
+    await Promise.all([first.read(), second.read()]);
+    first.set("panel", false);
+    first.setStatusModule("git", false);
+    second.set("rainRows", 4);
+    second.setStatusModule("cost", false);
+
+    expect(await Promise.all([first.write(), second.write()])).toEqual([true, true]);
+    const reader = new TokyoConfigManager();
+    await reader.read();
+    expect(reader.get()).toMatchObject({
+      panel: false, rainRows: 4, statusModules: { git: false, cost: false },
+    });
+
+    // Saving an unrelated value later must not replay this window's old changes.
+    first.set("panel", true);
+    expect(await first.write()).toBe(true);
+    second.set("rainRows", 5);
+    expect(await second.write()).toBe(true);
+    await reader.read();
+    expect(reader.get()).toMatchObject({
+      panel: true, rainRows: 5, statusModules: { git: false, cost: false },
+    });
+  });
+
+  it("preserves manual changes and unknown fields while applying an explicit panel command", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, JSON.stringify({ panel: true }));
+    const manager = new TokyoConfigManager();
+    await manager.read();
+    fs.writeFileSync(configPath, JSON.stringify({
+      panel: false, rainRows: 3, futureSetting: 42, statusModules: { git: false, extra: true },
+    }));
+    manager.setStatusModule("model", false);
+    expect(await manager.write()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({
+      panel: false, rainRows: 3, futureSetting: 42,
+      statusModules: { model: false, git: false, extra: true },
+    });
+    expect(manager.get().rainRows).toBe(DEFAULT_CONFIG.rainRows);
+    manager.set("panel", true);
+    expect(await manager.write(vi.fn(), "panel")).toBe(true);
+    expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({
+      panel: true, rainRows: 3, futureSetting: 42,
+      statusModules: { model: false, git: false, extra: true },
+    });
+  });
+
+  it("rechecks manual edits before retrying a Windows rename", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    fs.mkdirSync(path.dirname(configPath));
+    fs.writeFileSync(configPath, JSON.stringify({ panel: true, rainRows: 8 }));
+    const manager = new TokyoConfigManager();
+    await manager.read();
+    manager.set("panel", false);
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      vi.spyOn(fs.promises, "rename").mockImplementationOnce(async () => {
+        fs.writeFileSync(configPath, JSON.stringify({ panel: true, rainRows: 2 }));
+        throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+      });
+      expect(await manager.write()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({
+        panel: false, rainRows: 2,
+      });
+    } finally {
+      Object.defineProperty(process, "platform", { configurable: true, value: platform });
+    }
+  });
+
+  it("does not steal an old lock from a live window paused just before rename", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    const first = new TokyoConfigManager();
+    const second = new TokyoConfigManager();
+    await Promise.all([first.read(), second.read()]);
+    first.set("panel", false);
+    second.set("rainRows", 3);
+    let competingSave: boolean | undefined;
+    const rename = fs.promises.rename;
+    vi.spyOn(fs.promises, "rename").mockImplementationOnce(async (from, to) => {
+      const beforeSleep = new Date(Date.now() - 40_000);
+      fs.utimesSync(`${configPath}.lock`, beforeSleep, beforeSleep);
+      competingSave = await second.write(vi.fn());
+      await rename(from, to);
+    });
+    expect(await first.write()).toBe(true);
+    expect(competingSave).toBe(false);
+    expect(await second.write()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({ panel: false, rainRows: 3 });
+  });
+
+  it("does not release another window's replacement lock", async () => {
+    const lock = path.join(tempDir, "extensions", "pi-tokyo-night.json.lock");
+    const rename = fs.promises.rename;
+    vi.spyOn(fs.promises, "rename").mockImplementationOnce(async (from, to) => {
+      await rename(from, to);
+      fs.renameSync(lock, `${lock}.old`);
+      fs.mkdirSync(lock);
+    });
+    const manager = new TokyoConfigManager();
+    manager.set("panel", false);
+    expect(await manager.write()).toBe(true);
+    expect(fs.existsSync(lock)).toBe(true);
+  });
+
+  it("recovers a stale lock from a previous process and cleans it up after saving", async () => {
+    const configPath = path.join(tempDir, "extensions", "pi-tokyo-night.json");
+    const lock = `${configPath}.lock`;
+    fs.mkdirSync(path.join(lock, "123456.abandoned"), { recursive: true });
+    const probe = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("process exited"), { code: "ESRCH" });
+    });
+    const abandoned = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, abandoned, abandoned);
+    const manager = new TokyoConfigManager();
+    manager.set("panel", false);
+    expect(await manager.write()).toBe(true);
+    expect(probe).toHaveBeenCalledWith(123456, 0);
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual(["pi-tokyo-night.json"]);
+  });
+
   it.each(["{unfinished", "", "null", "[]", "false"])(
     "keeps invalid config %j untouched until a successful reload",
     async (broken) => {
@@ -750,6 +929,7 @@ describe("TokyoConfigManager persistence", () => {
     expect(manager.get()).toEqual(DEFAULT_CONFIG);
     manager.set("panel", false);
     expect(await manager.write(sink)).toBe(false);
+    expect(await manager.validateForThemeSave(sink)).toBe(false);
     expect(manager.blockedFile).toBe("settings.json");
     expect(fs.readFileSync(settingsPath, "utf8")).toBe("{not json");
     expect(fs.readdirSync(tempDir)).toEqual(["settings.json"]);

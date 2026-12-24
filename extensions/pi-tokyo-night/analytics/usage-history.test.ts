@@ -1,10 +1,11 @@
-import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFileSync, createReadStream } from "node:fs";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
+  getUsageHistoryCachePath,
   readUsageHistory,
   summarizeUsageHistory,
   UsageHistoryCache,
@@ -527,6 +528,89 @@ describe("summarizeUsageHistory", () => {
     }
   });
 
+  it("reuses verified usage lines on append and rechecks edits inside a growing session", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "live.jsonl");
+    const sessionCache = new UsageHistoryCache();
+    const options = { sessionsDirectory, cachePath: null, sessionCache };
+    const header = JSON.stringify({ type: "session", id: "live" }) + "\n";
+    const large = JSON.stringify({ type: "message", message: {
+      role: "toolResult", content: "x".repeat(600 * 1024),
+    } }) + "\n";
+    const entry = (id: string, input: number) => JSON.stringify({
+      type: "usage", id, timestamp: 1, usage: { input },
+    });
+    const initial = (input: number) => header + large + entry("middle", input) + "\n" + large;
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      await writeFile(file, initial(10));
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([10]);
+
+      await appendFile(file, entry("next", 20) + "\n");
+      parse.mockClear();
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([10, 20]);
+      expect(parse).not.toHaveBeenCalledWith(entry("middle", 10));
+      expect(parse).toHaveBeenCalledWith(entry("next", 20));
+
+      // Same file and old boundaries, but a usage value changed in the middle.
+      await writeFile(file, initial(70) + entry("next", 20) + "\n" + entry("last", 30) + "\n");
+      const updated = await readUsageHistory(options);
+      expect(updated?.records.map(r => r.tokens)).toEqual([70, 20, 30]);
+      expect(updated?.records).toEqual((await readUsageHistory({ sessionsDirectory }))?.records);
+      await writeFile(file, header + entry("replacement", 5));
+      expect((await readUsageHistory(options))?.records.map(r => r.tokens)).toEqual([5]);
+    } finally {
+      parse.mockRestore();
+      await sessionCache.dispose();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps UTF-8 and usage keys split over reads and completes unfinished lines only once", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "split.jsonl");
+    const sessionCache = new UsageHistoryCache();
+    const options = { sessionsDirectory, cachePath: null, sessionCache };
+    const record = JSON.stringify({
+      type: "usage", timestamp: 1, provider: "test", model: "東京", usage: { input: 13 },
+    });
+    const open = vi.mocked(createReadStream).getMockImplementation()!;
+    vi.mocked(createReadStream).mockImplementation((path, options) =>
+      open(path, { ...(typeof options === "object" ? options : {}), highWaterMark: 2 }));
+    try {
+      await writeFile(file, record + "\r\n" + record.slice(0, -1));
+      expect((await readUsageHistory(options))?.records.map(r => r.model)).toEqual(["東京"]);
+      await appendFile(file, "}\n");
+      expect((await readUsageHistory(options))?.records.map(r => r.model)).toEqual(["東京", "東京"]);
+    } finally {
+      vi.mocked(createReadStream).mockReset();
+      await sessionCache.dispose();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not read byte by byte if a session grows after the initial empty stat", async () => {
+    const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const file = join(sessionsDirectory, "empty.jsonl");
+    const open = vi.mocked(createReadStream).getMockImplementation()!;
+    let readSize = 0;
+    try {
+      await writeFile(file, "");
+      vi.mocked(createReadStream).mockImplementationOnce((path, options) => {
+        appendFileSync(file, JSON.stringify({ type: "usage", timestamp: 1, usage: { input: 8 } }) + "\n");
+        const stream = open(path, options);
+        readSize = stream.readableHighWaterMark;
+        return stream;
+      });
+      const history = await readUsageHistory({ sessionsDirectory });
+      expect(history?.records.map(r => r.tokens)).toEqual([8]);
+      expect(readSize).toBeGreaterThanOrEqual(64 * 1024);
+    } finally {
+      vi.mocked(createReadStream).mockReset();
+      await rm(sessionsDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("retains a large assistant entry when role appears after content", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
     const now = new Date(2026, 2, 10, 15);
@@ -786,6 +870,113 @@ describe("summarizeUsageHistory", () => {
     return JSON.stringify({ type: "session", version: 3, id, parentSession }) + "\n" +
       JSON.stringify(entry) + "\n";
   }
+
+  it("keeps default history across projects when Pi has no custom session directory", async () => {
+    const agent = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    try {
+      const project = join(agent, "sessions", "a");
+      for (const name of ["a", "b"]) {
+        const directory = join(agent, "sessions", name);
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, "main.jsonl"), session(name));
+      }
+      for (const sessionManager of [
+        { usesDefaultSessionDir: () => true, getSessionDir: () => project },
+        { getSessionDir: () => project },
+        // Older Pi versions return false and an empty path for in-memory sessions.
+        { usesDefaultSessionDir: () => false, getSessionDir: () => "" },
+      ]) {
+        const history = await readUsageHistory({ sessionManager });
+        expect(history?.records).toHaveLength(2);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(agent, { recursive: true, force: true });
+    }
+  });
+
+  it("scans only direct files in Pi's custom session directory without replacing the default cache", async () => {
+    const agent = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const custom = join(agent, "custom");
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => custom };
+    vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    try {
+      await mkdir(join(agent, "sessions", "a"), { recursive: true });
+      await writeFile(join(agent, "sessions", "a", "main.jsonl"), session("default"));
+      await mkdir(join(custom, "nested"), { recursive: true });
+      await writeFile(join(custom, "main.jsonl"), session("custom", undefined, {
+        type: "usage", timestamp: 1, usage: { input: 123 },
+      }));
+      await writeFile(join(custom, "nested", "other.jsonl"), session("nested"));
+
+      await readUsageHistory({ sessionCache });
+      const history = await readUsageHistory({ sessionManager, sessionCache });
+      expect(history?.records.map((record) => record.tokens)).toEqual([123]);
+      expect((await readUsageHistory({ sessionManager, sessionCache }))?.records).toBe(history?.records);
+      const explicit = await readUsageHistory({ sessionManager, sessionCache, sessionsDirectory: custom });
+      expect(explicit?.records).toHaveLength(2);
+      await sessionCache.dispose();
+      const saved = JSON.parse(await readFile(getUsageHistoryCachePath(agent), "utf8"));
+      expect(Object.keys(saved.files)).toEqual([join(agent, "sessions", "a", "main.jsonl")]);
+    } finally {
+      await sessionCache.dispose();
+      vi.unstubAllEnvs();
+      await rm(agent, { recursive: true, force: true });
+    }
+  });
+
+  it("requires the first valid entry to be a session only for Pi's custom directory", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => directory };
+    try {
+      await writeFile(join(directory, "usage.jsonl"), JSON.stringify(assistant));
+      await writeFile(join(directory, "late.jsonl"), '{}\n' + session("late"));
+      await writeFile(join(directory, "valid.jsonl"), '\n{bad\n{"type":"session"}\n' + JSON.stringify(assistant));
+      const explicit = { sessionCache, sessionsDirectory: directory };
+      const custom = { sessionCache, sessionManager };
+      expect((await readUsageHistory(explicit))?.records).toHaveLength(3);
+      const history = await readUsageHistory(custom);
+      expect(history?.records).toHaveLength(1);
+      expect((await readUsageHistory(custom))?.records).toBe(history?.records);
+      expect((await readUsageHistory(explicit))?.records).toHaveLength(3);
+    } finally {
+      await sessionCache.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes a whole custom session when Pi cannot read its name, even after a valid reply", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));
+    const sessionCache = new UsageHistoryCache();
+    const sessionManager = { usesDefaultSessionDir: () => false, getSessionDir: () => directory };
+    const options = { sessionManager, sessionCache };
+    const info = (name: unknown) => JSON.stringify({ type: "session_info", name });
+    try {
+      const invalid = [123, 0, true, false, {}, []];
+      for (const [i, name] of invalid.entries()) {
+        const id = `bad-${i}`;
+        await writeFile(join(directory, `${id}.jsonl`), session(id) + info(name) + "\n" + info("later") + "\n");
+      }
+      const valid = join(directory, "valid.jsonl");
+      const names = ["name", "", null, undefined].map(info).join("\n");
+      const nested = JSON.stringify({ type: "custom", data: { type: "session_info", name: 0 } });
+      await writeFile(valid, session("valid") + names + "\n" + nested + "\n");
+      const first = await readUsageHistory(options);
+      expect(first?.records.map(record => record.tokens)).toEqual([17]);
+      expect((await readUsageHistory(options))?.records).toBe(first?.records);
+
+      // The last line without a newline uses the byte path outside the dense run.
+      await appendFile(valid, info(false));
+      expect((await readUsageHistory(options))?.records).toEqual([]);
+      expect((await readUsageHistory({ sessionsDirectory: directory }))?.records).toHaveLength(invalid.length + 1);
+    } finally {
+      await sessionCache.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it("counts the same Pi usage sources as the status bar once across forks and imports", async () => {
     const sessionsDirectory = await mkdtemp(join(tmpdir(), "tokyo-usage-"));

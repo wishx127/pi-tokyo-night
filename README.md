@@ -81,7 +81,11 @@ Open with `/tokyo-night`. Neon Studio uses Pi's standard custom UI area—not an
 | Usage      | 3/7/30-day or all-conversation local token trends, Top 5 model series, and filterable legend      |
 | Rain       | Auto / Manual / Static, Rain Rows; Manual also exposes Rain Tick and Max Rain Drops                |
 
-The status bar shows the current session. Each time you return to Usage, Neon Studio checks local sessions for changes. Both views include reported usage from assistant replies, tools, subagents, cache warmups and summaries. Usage adds input, output and cache writes. The status bar lists cache reads separately. Entries without a known model appear under `Others`.
+Theme previews recolor all of Pi. If a preview pauses Automatic, Studio prompts you to restart Pi on exit to resume following terminal colors.
+
+If a save fails and Studio stays open, press `Esc` to retry or `Ctrl+C` to discard unsaved changes and exit. Settings already saved remain in effect.
+
+The status bar shows the current session. Each time you return to Usage, Neon Studio checks sessions across all projects by default. With a custom Pi session directory, Usage only counts sessions directly in that directory. Both views include reported usage from assistant replies, tools, subagents, cache warmups and summaries. Usage adds input, output and cache writes. The status bar lists cache reads separately. Entries without a known model appear under `Others`.
 
 Imported copies and forks share their earlier usage. If an intermediate session is missing, Neon Studio counts shared entries once only when it can identify a single source.
 
@@ -90,7 +94,7 @@ Extension settings are persisted in an extension-owned file:
 - **Windows:** `%USERPROFILE%\.pi\agent\extensions\pi-tokyo-night.json`
 - **macOS / Linux:** `~/.pi/agent/extensions/pi-tokyo-night.json`
 
-On first run, the extension copies existing Tokyo Night settings from Pi's `settings.json` if present. Neon Studio applies changes live. Pi loads manual edits to the extension file on the next start. Omitted status modules are enabled by default. Existing configurations without `rainMode` use Manual to preserve their rain settings.
+On first run, the extension copies existing Tokyo Night settings from Pi's `settings.json` if present. Neon Studio applies changes live and saves only the settings you change. If two windows change the same setting, the last save wins. Pi loads manual edits to the extension file on the next start. Omitted status modules are enabled by default. Existing configurations without `rainMode` use Manual to preserve their rain settings.
 
 If Tokyo Night cannot read a settings file, it warns you and leaves the file untouched. Changes apply only to the current session. Fix the file and run `/reload` to load it again and resume saving. Reloading discards temporary changes.
 
