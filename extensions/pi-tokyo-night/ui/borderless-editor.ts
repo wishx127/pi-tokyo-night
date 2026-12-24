@@ -41,6 +41,7 @@ export class BorderlessEditor extends CustomEditor {
   private readonly tuiRef: TUI;
   private readonly hideBorder = (border: string) => /[↑↓.]/.test(border) ? SCROLL_BORDER : "";
   private statusRows = Infinity;
+  private workingRows = 0;
   private measuredInput?: {
     width: number;
     rows: number;
@@ -112,6 +113,7 @@ export class BorderlessEditor extends CustomEditor {
       if (
         cached && cached.width === width && cached.rows === this.tuiRef.terminal?.rows &&
         cached.fullscreen === isFullscreenTui(this.tuiRef) && cached.config === config &&
+        (!cached.fullscreen || this.workingRows === (this.dependencies.getWorkingRows?.() ?? 0)) &&
         cached.padding === (this.getPaddingX?.() ?? 0) && this.isShowingAutocomplete?.() === false &&
         cached.text === this.getText() && (cached.promptWidth === 0 ||
           cached.promptWidth === visibleWidth(this.promptPrefix(this.dependencies.getPalette?.())))
@@ -139,6 +141,7 @@ export class BorderlessEditor extends CustomEditor {
       // before rendering without locking its property descriptor.
       this.borderColor = this.hideBorder;
       const config = this.dependencies.config.get();
+      this.workingRows = isFullscreenTui(this.tuiRef) ? this.dependencies.getWorkingRows?.() ?? 0 : 0;
       if (width < 10 && config.editorFrame) {
         const innerWidth = getFrameContentWidth(width, true);
         const top = config.panel ? 0 : 1;
@@ -184,20 +187,20 @@ export class BorderlessEditor extends CustomEditor {
         let menu = lines.slice(bottomBorder + 1);
         let menuOffset = 0;
         const rows = this.tuiRef.terminal?.rows;
-        if (menu.length && Number.isFinite(rows) && rows > 0) {
-          // Pi fixes the menu size when it opens. Scroll its rendered window
-          // around the selected row without replacing the list on resize.
-          // The fullscreen dock shares space with the transcript, spacer,
-          // frame and loader. Other widgets can use the loader's rows at idle.
+        if ((menu.length || this.workingRows) && Number.isFinite(rows) && rows > 0) {
+          // Pi can clip the loader before the editor. Reserve its wrapped rows
+          // first. With an idle menu, leave two rows for other widgets.
+          const widgetRows = menu.length ? Math.max(2, this.workingRows) : this.workingRows;
           const overhead = isFullscreenTui(this.tuiRef)
-            ? 2 + Number(this.dependencies.config.get().editorFrame) + Math.max(2, this.dependencies.getWorkingRows?.() ?? 0)
+            ? 2 + Number(this.dependencies.config.get().editorFrame) + widgetRows
             : 0;
           // An active menu still consumes Enter even if all its rows are clipped.
           // Keep the cursor and one candidate before spending space on context.
-          const budget = Math.max(2, Math.floor(rows) - overhead);
-          if (input.length >= budget) {
+          const candidateRows = Number(menu.length > 0);
+          const budget = Math.max(1 + candidateRows, Math.floor(rows) - overhead);
+          const inputRows = budget - candidateRows;
+          if (input.length > inputRows) {
             const cursor = input.findIndex(line => line.includes(CURSOR_MARKER));
-            const inputRows = budget - 1;
             inputOffset = Math.max(0, cursor - inputRows + 1);
             input = input.slice(inputOffset, inputOffset + inputRows);
           }
@@ -241,7 +244,7 @@ export class BorderlessEditor extends CustomEditor {
     const rows = this.tuiRef.terminal?.rows;
     const { editorFrame, panel } = this.dependencies.config.get();
     if (Number.isFinite(rows) && rows > 0) {
-      if (panel && lines.length <= rows && this.statusRows === Infinity && this.isShowingAutocomplete?.() === false) {
+      if (panel && lines.length <= rows && this.isShowingAutocomplete?.() === false) {
         // A live paste marker wraps differently from the same literal text.
         const text = this.getText();
         if (!text.includes("[paste #")) {

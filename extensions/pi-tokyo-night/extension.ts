@@ -1428,7 +1428,7 @@ export function registerTokyoNightExtension(
           const previousPanel = configManager.get().panel;
           configManager.set("panel", arg === "on");
           const snapshot = configManager.get();
-          const saved = await configManager.write(errorSink);
+          const saved = await configManager.write(errorSink, "panel");
           if (!saved && !configManager.blockedFile) {
             if (configManager.get() === snapshot) configManager.set("panel", previousPanel);
             if (ctx.hasUI && (!commandSession || isCurrent(commandSession))) {
@@ -1491,12 +1491,20 @@ export function registerTokyoNightExtension(
       };
       let automaticPreviewRevision = 0;
       let automaticPreviewPending = false;
+      let automaticRestartNotice: string | undefined;
+      const applyPreview = (preview: Theme): NeonStudioThemeResult => {
+        // Applying even the same Theme instance disables Pi's terminal color tracking.
+        if (ctx.ui.theme.name === preview.name) return { success: true };
+        const result = ctx.ui.setTheme(preview);
+        if (result.success && persistedThemeChoice === "automatic") {
+          automaticRestartNotice = "Theme preview paused Automatic. Restart Pi to follow terminal theme changes again.";
+        }
+        return result;
+      };
       const restoreOpeningTheme = (): NeonStudioThemeResult => {
         automaticPreviewRevision += 1;
         automaticPreviewPending = false;
-        return openingTheme && ctx.ui.theme.name !== openingTheme.name
-          ? ctx.ui.setTheme(openingTheme)
-          : { success: true };
+        return openingTheme ? applyPreview(openingTheme) : { success: true };
       };
       let automaticPreviewTheme: Theme | undefined;
       let previewAutomaticTheme: (() => void) | undefined;
@@ -1521,7 +1529,7 @@ export function registerTokyoNightExtension(
               : themeNameFor("light")} is not available.`,
           };
         }
-        return openingTheme ? ctx.ui.setTheme(preview) : { success: true };
+        return openingTheme ? applyPreview(preview) : { success: true };
       };
       const saveTheme = (
         choice: NeonStudioThemeChoice,
@@ -1558,6 +1566,7 @@ export function registerTokyoNightExtension(
               error instanceof Error ? error.message : String(error),
             );
           }
+          if (applied.success) automaticRestartNotice = undefined;
           return applied.success
             ? applied
             : rollbackFixedSetting(
@@ -1567,12 +1576,8 @@ export function registerTokyoNightExtension(
         if (automaticPreviewPending) {
           const restored = restoreOpeningTheme();
           if (!restored.success) return restored;
-        } else if (
-          openingTheme &&
-          automaticPreviewTheme &&
-          ctx.ui.theme.name !== automaticPreviewTheme.name
-        ) {
-          const applied = ctx.ui.setTheme(automaticPreviewTheme);
+        } else if (openingTheme && automaticPreviewTheme) {
+          const applied = applyPreview(automaticPreviewTheme);
           if (!applied.success) return applied;
         }
         if (configuredTheme === TOKYO_NIGHT_AUTOMATIC_THEME_SETTING) {
@@ -1582,16 +1587,7 @@ export function registerTokyoNightExtension(
           TOKYO_NIGHT_AUTOMATIC_THEME_SETTING,
         );
         if (result.success) {
-          try {
-            ctx.ui.notify(
-              "Automatic Tokyo Night saved. Restart Pi to keep following terminal theme changes.",
-              "info",
-            );
-          } catch (error) {
-            if (!isStaleExtensionContextError(error)) {
-              handleExtensionError(error, "Automatic theme notification");
-            }
-          }
+          automaticRestartNotice = "Automatic Tokyo Night saved. Restart Pi to keep following terminal theme changes.";
         }
         return result;
       };
@@ -1627,7 +1623,7 @@ export function registerTokyoNightExtension(
                 tui.requestRender();
                 return;
               }
-              const result = ctx.ui.setTheme(preview);
+              const result = applyPreview(preview);
               if (!result.success) {
                 ctx.ui.notify(
                   result.error ?? `Could not preview ${themeNameFor(scheme)}.`,
@@ -1698,11 +1694,22 @@ export function registerTokyoNightExtension(
             previewThemes,
             getTheme: openingTheme ? () => ctx.ui.theme : undefined,
             getAutomaticTheme: () => automaticPreviewTheme,
-            loadUsageHistory: (signal) => readUsageHistory({ signal, sessionCache: studioSession.usageHistoryCache }),
+            loadUsageHistory: (signal) => readUsageHistory({
+              signal,
+              sessionManager: studioSession.context.sessionManager,
+              sessionCache: studioSession.usageHistoryCache,
+            }),
           });
           activeNeonStudio.component = studioComponent.current;
           return studioComponent.current;
         });
+        if (automaticRestartNotice && isCurrent(studioSession)) {
+          try {
+            ctx.ui.notify(automaticRestartNotice, "info");
+          } catch (error) {
+            if (!isStaleExtensionContextError(error)) handleExtensionError(error, "Automatic theme notification");
+          }
+        }
         warnTemporarySettings(ctx, studioSession);
       } finally {
         studioComponent.current?.dispose();
