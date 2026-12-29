@@ -149,6 +149,9 @@ function main() {
   for (const requiredFile of [
     "LICENSE",
     "README.md",
+    "README.zh-CN.md",
+    "docs/guide.md",
+    "docs/guide.zh-CN.md",
     "assets/rain-demo.gif",
     "themes/tokyo-night-dark.json",
     "themes/tokyo-night-light.json",

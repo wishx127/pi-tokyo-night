@@ -20,7 +20,9 @@ Thumbs.db
 .pi-compat-*
 
 # Documents
-docs/
+**/docs/*
+!/docs/guide.md
+!/docs/guide.zh-CN.md
 
 # Agents
 AGENTS.md

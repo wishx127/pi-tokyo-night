@@ -42,6 +42,7 @@ export function getCompatibilityPackages(piVersion) {
 export const COMPATIBILITY_PROJECT_ENTRIES = Object.freeze([
   ".github",
   "assets",
+  "docs",
   "extensions",
   "scripts",
   "themes",
